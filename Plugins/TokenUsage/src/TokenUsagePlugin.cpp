@@ -18,8 +18,8 @@ const wchar_t* SourceDisplayName(SourceKind source) {
         return L"Codex";
     case SourceKind::Claude:
         return L"Claude Code";
-    case SourceKind::OpenCode:
-        return L"OpenCode";
+    case SourceKind::Antigravity:
+        return L"Antigravity";
     }
     return L"未知";
 }
@@ -100,7 +100,7 @@ const wchar_t* TokenUsagePlugin::GetInfo(PluginInfoIndex index) {
     case TMI_NAME:
         return L"大模型 Token 用量";
     case TMI_DESCRIPTION:
-        return L"统计 Codex、Claude Code 和 OpenCode 的本地 Token 使用量";
+        return L"统计 Codex、Claude Code 和 Antigravity 的本地 Token 使用量";
     case TMI_AUTHOR:
         return L"Codex";
     case TMI_COPYRIGHT:

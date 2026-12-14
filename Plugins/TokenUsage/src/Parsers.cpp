@@ -10,9 +10,11 @@
 #include <charconv>
 #include <fstream>
 #include <limits>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
 #include <system_error>
 #include <unordered_set>
 
@@ -23,7 +25,9 @@ using Json = nlohmann::json;
 
 constexpr int kCodexParserVersion = 2;
 constexpr int kClaudeParserVersion = 1;
-constexpr int kOpenCodeParserVersion = 1;
+constexpr int kAntigravityParserVersion = 1;
+// 已入库的 step 之前多回看这么多条,覆盖"较早的回复稍后才写入用量"的情况;重复事件由事件键去重。
+constexpr std::int64_t kAntigravityRescanSteps = 20;
 constexpr std::int64_t kCodexReplayPendingState = -1;
 constexpr std::int64_t kCodexNativeTaskToleranceMs = 3000;
 
@@ -107,24 +111,6 @@ TokenBreakdown ClaudeBreakdown(const Json& usage) {
     result.total = SaturatingAdd(result.input, result.output);
     result.total = SaturatingAdd(result.total, result.cache_write);
     result.total = SaturatingAdd(result.total, result.cache_read);
-    return result;
-}
-
-TokenBreakdown OpenCodeBreakdown(const Json& tokens) {
-    TokenBreakdown result;
-    result.input = JsonUnsigned(tokens, "input");
-    result.output = JsonUnsigned(tokens, "output");
-    result.reasoning = JsonUnsigned(tokens, "reasoning");
-    if (tokens.contains("cache") && tokens["cache"].is_object()) {
-        result.cache_read = JsonUnsigned(tokens["cache"], "read");
-        result.cache_write = JsonUnsigned(tokens["cache"], "write");
-    }
-    result.total = JsonUnsigned(tokens, "total");
-    if (result.total == 0) {
-        result.total = SaturatingAdd(result.input, result.output);
-        result.total = SaturatingAdd(result.total, result.cache_read);
-        result.total = SaturatingAdd(result.total, result.cache_write);
-    }
     return result;
 }
 
@@ -321,26 +307,6 @@ bool HasAnyRoot(const std::vector<std::filesystem::path>& roots) {
     });
 }
 
-std::int64_t JsonTimestampMs(const Json& object, const char* key) {
-    if (!object.is_object() || !object.contains(key)) {
-        return 0;
-    }
-    const auto& value = object[key];
-    if (value.is_number_integer()) {
-        return value.get<std::int64_t>();
-    }
-    if (value.is_number_unsigned()) {
-        const auto number = value.get<std::uint64_t>();
-        return number <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())
-                   ? static_cast<std::int64_t>(number)
-                   : 0;
-    }
-    if (value.is_string()) {
-        return ParseTimestampUtcMs(value.get_ref<const std::string&>()).value_or(0);
-    }
-    return 0;
-}
-
 void ParseClaudeEnvelope(UsageRepository& repository, const Json& root, const std::string& path,
                          ParserReport& report) {
     const Json* envelope = &root;
@@ -410,7 +376,7 @@ public:
         const auto utf8 = WideToUtf8(path.wstring());
         if (sqlite3_open_v2(utf8.c_str(), &database_, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX,
                             nullptr) != SQLITE_OK) {
-            const std::string error = database_ == nullptr ? "OpenCode database open failed"
+            const std::string error = database_ == nullptr ? "SQLite database open failed"
                                                             : sqlite3_errmsg(database_);
             if (database_ != nullptr) {
                 sqlite3_close(database_);
@@ -435,32 +401,161 @@ private:
     sqlite3* database_{};
 };
 
-void ParseOpenCodeMessage(UsageRepository& repository, const std::string& id,
-                          const std::string& session_id, std::int64_t row_timestamp,
-                          const Json& data, const std::string& source_file, ParserReport& report) {
-    if (!data.contains("tokens") || !data["tokens"].is_object()) {
-        return;
+// ---- Antigravity ----
+// Antigravity 把每个会话存成一个 SQLite 库(~/.gemini/antigravity/conversations/<id>.db)。
+// steps.metadata 是 protobuf,没有公开 schema,以下字段含义来自对本机数据的观察:
+//   字段 1  = 创建时间(Timestamp: 1 秒 / 2 纳秒)
+//   字段 9  = 模型用量:2 输入、3 输出、4 缓存写入、5 缓存读取、7 消息 ID
+//             (9/10 是输出的子拆分,其和恒等于 3,已包含在输出内,不能重复累加)
+// 父/子会话库会复制同一批历史消息,因此事件键只使用消息 ID,不带库名。
+
+struct ProtoField {
+    std::uint32_t number{};
+    int wire{};
+    std::uint64_t value{};
+    std::string_view bytes;
+};
+
+class ProtoReader {
+public:
+    explicit ProtoReader(std::string_view data) : data_(data) {}
+
+    bool Next(ProtoField& field) {
+        if (position_ >= data_.size()) {
+            return false;
+        }
+        std::uint64_t key = 0;
+        if (!Varint(key)) {
+            failed_ = true;
+            return false;
+        }
+        field = ProtoField{static_cast<std::uint32_t>(key >> 3), static_cast<int>(key & 7), 0, {}};
+        switch (field.wire) {
+        case 0:
+            failed_ = !Varint(field.value);
+            return !failed_;
+        case 1:
+            return Take(8, field.bytes);
+        case 2: {
+            std::uint64_t length = 0;
+            if (!Varint(length) || length > data_.size() - position_) {
+                failed_ = true;
+                return false;
+            }
+            return Take(static_cast<std::size_t>(length), field.bytes);
+        }
+        case 5:
+            return Take(4, field.bytes);
+        default:
+            failed_ = true;
+            return false;
+        }
     }
-    auto tokens = OpenCodeBreakdown(data["tokens"]);
-    if (tokens.total == 0) {
-        return;
+
+    bool Failed() const {
+        return failed_;
     }
-    std::int64_t timestamp = row_timestamp;
-    if (data.contains("time") && data["time"].is_object()) {
-        timestamp = JsonTimestampMs(data["time"], "created");
+
+private:
+    bool Varint(std::uint64_t& value) {
+        value = 0;
+        for (int shift = 0; shift < 64; shift += 7) {
+            if (position_ >= data_.size()) {
+                return false;
+            }
+            const auto byte = static_cast<unsigned char>(data_[position_++]);
+            value |= static_cast<std::uint64_t>(byte & 0x7F) << shift;
+            if ((byte & 0x80) == 0) {
+                return true;
+            }
+        }
+        return false;
     }
-    if (timestamp <= 0) {
-        ++report.parse_errors;
-        return;
+
+    bool Take(std::size_t count, std::string_view& out) {
+        if (count > data_.size() - position_) {
+            failed_ = true;
+            return false;
+        }
+        out = data_.substr(position_, count);
+        position_ += count;
+        return true;
     }
-    const auto key = id.empty() ? session_id + "|" + std::to_string(timestamp) : id;
-    repository.UpsertEvent(UsageEvent{SourceKind::OpenCode,
-                                      "message:" + StableHashHex(key),
-                                      timestamp,
-                                      LocalDayFromUtcMs(timestamp),
-                                      tokens,
-                                      source_file});
-    ++report.events_seen;
+
+    std::string_view data_;
+    std::size_t position_{};
+    bool failed_{};
+};
+
+struct AntigravityStep {
+    std::int64_t timestamp_ms{};
+    std::string message_id;
+    TokenBreakdown tokens;
+    bool has_usage{};
+};
+
+// 解码失败返回 std::nullopt;没有用量的 step(工具调用等)返回 has_usage=false。
+std::optional<AntigravityStep> DecodeAntigravityStep(std::string_view metadata) {
+    AntigravityStep step;
+    ProtoReader reader(metadata);
+    ProtoField field;
+    while (reader.Next(field)) {
+        if (field.number == 1 && field.wire == 2) {
+            ProtoReader inner(field.bytes);
+            ProtoField part;
+            std::uint64_t seconds = 0;
+            std::uint64_t nanos = 0;
+            while (inner.Next(part)) {
+                if (part.wire != 0) {
+                    continue;
+                }
+                if (part.number == 1) {
+                    seconds = part.value;
+                } else if (part.number == 2) {
+                    nanos = part.value;
+                }
+            }
+            if (seconds > 0 && seconds < 4'102'444'800ULL) {
+                step.timestamp_ms = static_cast<std::int64_t>(seconds * 1000 + nanos / 1'000'000);
+            }
+        } else if (field.number == 9 && field.wire == 2) {
+            ProtoReader inner(field.bytes);
+            ProtoField part;
+            while (inner.Next(part)) {
+                if (part.wire == 0) {
+                    switch (part.number) {
+                    case 2:
+                        step.tokens.input = part.value;
+                        break;
+                    case 3:
+                        step.tokens.output = part.value;
+                        break;
+                    case 4:
+                        step.tokens.cache_write = part.value;
+                        break;
+                    case 5:
+                        step.tokens.cache_read = part.value;
+                        break;
+                    default:
+                        break;
+                    }
+                } else if (part.wire == 2 && part.number == 7) {
+                    step.message_id.assign(part.bytes);
+                }
+            }
+            if (inner.Failed()) {
+                return std::nullopt;
+            }
+            step.tokens.total = SaturatingAdd(
+                SaturatingAdd(step.tokens.input, step.tokens.output),
+                SaturatingAdd(step.tokens.cache_write, step.tokens.cache_read));
+            step.has_usage = step.tokens.total > 0;
+        }
+    }
+    if (reader.Failed()) {
+        return std::nullopt;
+    }
+    return step;
 }
 
 } // namespace
@@ -486,9 +581,11 @@ ParserPaths DiscoverParserPaths() {
     AddUniqueRoot(paths.claude_roots, profile / L".config" / L"claude" / L"projects");
     AddUniqueRoot(paths.claude_roots, profile / L".claude" / L"projects");
 
-    const auto opencode_data = GetEnvironmentVariableString(L"OPENCODE_DATA_DIR");
-    paths.opencode_root = opencode_data.empty() ? profile / L".local" / L"share" / L"opencode"
-                                                 : std::filesystem::path(opencode_data);
+    // ANTIGRAVITY_HOME 是本插件自定义的覆盖项,Antigravity 本身不提供对应变量。
+    const auto antigravity_home = GetEnvironmentVariableString(L"ANTIGRAVITY_HOME");
+    paths.antigravity_root = antigravity_home.empty()
+                                 ? profile / L".gemini" / L"antigravity"
+                                 : std::filesystem::path(antigravity_home);
     return paths;
 }
 
@@ -643,118 +740,102 @@ ParserReport ParseClaudeLogs(UsageRepository& repository,
     return report;
 }
 
-ParserReport ParseOpenCodeLogs(UsageRepository& repository, const std::filesystem::path& root) {
-    ParserReport report{SourceKind::OpenCode, {root}};
+ParserReport ParseAntigravityLogs(UsageRepository& repository, const std::filesystem::path& root) {
+    ParserReport report{SourceKind::Antigravity, {root}};
+    const auto conversations = root / L"conversations";
     std::error_code error;
-    report.available = std::filesystem::exists(root, error);
+    report.available = std::filesystem::exists(conversations, error);
     if (!report.available) {
         return report;
     }
 
     std::vector<std::filesystem::path> databases;
-    for (std::filesystem::directory_iterator iterator(root, error), end; iterator != end;
+    for (std::filesystem::directory_iterator iterator(conversations, error), end; iterator != end;
          iterator.increment(error)) {
         if (error) {
             error.clear();
             continue;
         }
-        const auto name = iterator->path().filename().wstring();
-        if (iterator->is_regular_file(error) && iterator->path().extension() == L".db" &&
-            (name == L"opencode.db" || name.starts_with(L"opencode-"))) {
+        if (iterator->is_regular_file(error) && iterator->path().extension() == L".db") {
             databases.push_back(iterator->path());
         }
     }
 
-    std::unordered_set<std::string> database_ids;
     for (const auto& path : databases) {
         try {
             const auto source_file = NormalizedPath(path);
             const auto existing = repository.LoadSourceState(source_file);
-            const auto start_timestamp = existing ? std::max<std::int64_t>(0, existing->last_timestamp - 300'000) : 0;
+            std::int64_t first_index = 0;
+            std::int64_t next_index = 0;
+            std::int64_t last_timestamp = 0;
+            if (existing && existing->parser_version == kAntigravityParserVersion) {
+                next_index = static_cast<std::int64_t>(existing->byte_offset);
+                first_index = std::max<std::int64_t>(0, next_index - kAntigravityRescanSteps);
+                last_timestamp = existing->last_timestamp;
+            } else if (existing) {
+                repository.DeleteEventsForSourceFile(SourceKind::Antigravity, source_file);
+            }
+
             ReadOnlyDatabase database(path);
             sqlite3_stmt* statement = nullptr;
-            const char* sql =
-                "SELECT id,session_id,time_created,data FROM message WHERE time_created>=? "
-                "ORDER BY time_created,id;";
-            if (sqlite3_prepare_v2(database.Get(), sql, -1, &statement, nullptr) != SQLITE_OK) {
-                throw std::runtime_error(sqlite3_errmsg(database.Get()));
+            if (sqlite3_prepare_v2(database.Get(),
+                                   "SELECT idx,metadata FROM steps WHERE idx>=? ORDER BY idx;", -1,
+                                   &statement, nullptr) != SQLITE_OK) {
+                const std::string message = sqlite3_errmsg(database.Get());
+                if (message.starts_with("no such table")) {
+                    continue; // 会话库刚创建,尚未写入 steps 表。
+                }
+                throw std::runtime_error(message);
             }
-            sqlite3_bind_int64(statement, 1, start_timestamp);
-            std::int64_t last_timestamp = existing ? existing->last_timestamp : 0;
+            sqlite3_bind_int64(statement, 1, first_index);
+            const auto stem = WideToUtf8(path.stem().wstring());
             while (sqlite3_step(statement) == SQLITE_ROW) {
-                const auto* id_text = reinterpret_cast<const char*>(sqlite3_column_text(statement, 0));
-                const auto* session_text = reinterpret_cast<const char*>(sqlite3_column_text(statement, 1));
-                const auto timestamp = sqlite3_column_int64(statement, 2);
-                const auto* data_text = reinterpret_cast<const char*>(sqlite3_column_text(statement, 3));
-                const std::string id = id_text == nullptr ? "" : id_text;
-                database_ids.insert(id);
-                if (data_text == nullptr) {
+                const auto index = sqlite3_column_int64(statement, 0);
+                const auto* blob = static_cast<const char*>(sqlite3_column_blob(statement, 1));
+                const auto size = sqlite3_column_bytes(statement, 1);
+                if (blob == nullptr || size <= 0) {
+                    continue;
+                }
+                const auto step = DecodeAntigravityStep(
+                    std::string_view(blob, static_cast<std::size_t>(size)));
+                if (!step) {
                     ++report.parse_errors;
                     continue;
                 }
-                const auto data = Json::parse(data_text, nullptr, false);
-                if (data.is_discarded()) {
+                if (!step->has_usage) {
+                    continue;
+                }
+                if (step->timestamp_ms <= 0) {
                     ++report.parse_errors;
                     continue;
                 }
-                ParseOpenCodeMessage(repository, id, session_text == nullptr ? "" : session_text,
-                                     timestamp, data, source_file, report);
-                last_timestamp = std::max(last_timestamp, timestamp);
+                const auto key = step->message_id.empty()
+                                     ? "step:" + StableHashHex(stem + "|" + std::to_string(index))
+                                     : "msg:" + StableHashHex(step->message_id);
+                repository.UpsertEvent(UsageEvent{SourceKind::Antigravity,
+                                                  key,
+                                                  step->timestamp_ms,
+                                                  LocalDayFromUtcMs(step->timestamp_ms),
+                                                  step->tokens,
+                                                  source_file});
+                ++report.events_seen;
+                next_index = std::max(next_index, index + 1);
+                last_timestamp = std::max(last_timestamp, step->timestamp_ms);
             }
             sqlite3_finalize(statement);
             ++report.files_scanned;
             std::error_code size_error;
-            const auto size = std::filesystem::file_size(path, size_error);
+            const auto file_size = std::filesystem::file_size(path, size_error);
             repository.SaveSourceState(SourceState{source_file,
-                                                   size_error ? 0 : size,
+                                                   size_error ? 0 : file_size,
                                                    FileModifiedStamp(path),
-                                                   0,
+                                                   static_cast<std::uint64_t>(next_index),
                                                    last_timestamp,
                                                    {},
-                                                   kOpenCodeParserVersion});
+                                                   kAntigravityParserVersion});
         } catch (const std::exception& database_error) {
             ++report.parse_errors;
             report.error = Utf8ToWide(database_error.what());
-        }
-    }
-
-    const auto legacy_root = root / L"storage" / L"message";
-    if (std::filesystem::exists(legacy_root, error)) {
-        for (std::filesystem::recursive_directory_iterator iterator(
-                 legacy_root, std::filesystem::directory_options::skip_permission_denied, error),
-             end;
-             iterator != end; iterator.increment(error)) {
-            if (error) {
-                error.clear();
-                continue;
-            }
-            if (!iterator->is_regular_file(error) || iterator->path().extension() != L".json") {
-                continue;
-            }
-            try {
-                std::ifstream stream(iterator->path(), std::ios::binary);
-                const Json data = Json::parse(stream, nullptr, false);
-                if (data.is_discarded()) {
-                    ++report.parse_errors;
-                    continue;
-                }
-                const auto id = JsonString(data, "id").empty()
-                                    ? WideToUtf8(iterator->path().stem().wstring())
-                                    : JsonString(data, "id");
-                if (database_ids.contains(id)) {
-                    continue;
-                }
-                const auto session = JsonString(data, "sessionID");
-                const auto timestamp = data.contains("time") && data["time"].is_object()
-                                           ? JsonTimestampMs(data["time"], "created")
-                                           : 0;
-                ParseOpenCodeMessage(repository, id, session, timestamp, data,
-                                     NormalizedPath(iterator->path()), report);
-                ++report.files_scanned;
-            } catch (const std::exception& file_error) {
-                ++report.parse_errors;
-                report.error = Utf8ToWide(file_error.what());
-            }
         }
     }
     return report;

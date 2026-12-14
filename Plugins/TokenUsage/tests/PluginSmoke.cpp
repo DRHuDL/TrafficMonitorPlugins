@@ -61,7 +61,7 @@ int wmain(int argc, wchar_t** argv) {
                 "tooltip is not exactly three non-empty lines");
         Require(tooltip.find(L"Codex 今日") == std::wstring::npos &&
                     tooltip.find(L"Claude Code 今日") == std::wstring::npos &&
-                    tooltip.find(L"OpenCode 今日") == std::wstring::npos,
+                    tooltip.find(L"Antigravity 今日") == std::wstring::npos,
                 "tooltip still contains source daily details");
         Sleep(250);
         Require(plugin->GetItem(0)->GetItemValueText() != nullptr, "today value missing");

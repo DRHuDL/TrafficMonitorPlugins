@@ -55,7 +55,7 @@ add_library(TrafficMonitorTokenUsage SHARED
     src/TokenUsagePlugin.rc
     src/dllmain.cpp
 )
-target_link_libraries(TrafficMonitorTokenUsage PRIVATE TokenUsageCore comctl32 dwmapi gdi32 user32)
+target_link_libraries(TrafficMonitorTokenUsage PRIVATE TokenUsageCore comctl32 dwmapi gdi32 gdiplus uxtheme advapi32 user32)
 target_compile_definitions(TrafficMonitorTokenUsage PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 set_target_properties(TrafficMonitorTokenUsage PROPERTIES OUTPUT_NAME "TrafficMonitorTokenUsage")
 

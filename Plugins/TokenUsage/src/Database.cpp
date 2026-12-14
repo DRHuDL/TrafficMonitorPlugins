@@ -220,8 +220,8 @@ std::vector<DailyUsage> UsageRepository::LoadDailyTotals() {
             index = SourceIndex(SourceKind::Codex);
         } else if (source == "claude") {
             index = SourceIndex(SourceKind::Claude);
-        } else if (source == "opencode") {
-            index = SourceIndex(SourceKind::OpenCode);
+        } else if (source == "antigravity") {
+            index = SourceIndex(SourceKind::Antigravity);
         }
         if (index < kSourceCount) {
             result.back().by_source[index] = ColumnToken(statement.Get(), 2);

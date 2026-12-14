@@ -46,7 +46,7 @@ inline int SelectedAgentCount(int mask) {
 
 inline std::wstring AgentSelectionText(int mask) {
     static constexpr std::array<const wchar_t*, kSourceCount> names{
-        L"Codex", L"Claude Code", L"OpenCode",
+        L"Codex", L"Claude Code", L"Antigravity",
     };
 
     const int normalized = NormalizeAgentMask(mask);

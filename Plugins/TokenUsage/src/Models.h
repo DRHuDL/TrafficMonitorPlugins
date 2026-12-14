@@ -11,7 +11,7 @@ namespace token_usage {
 enum class SourceKind : std::uint8_t {
     Codex = 0,
     Claude = 1,
-    OpenCode = 2,
+    Antigravity = 2,
 };
 
 inline constexpr std::size_t kSourceCount = 3;
@@ -22,8 +22,8 @@ inline const char* SourceName(SourceKind source) {
         return "codex";
     case SourceKind::Claude:
         return "claude";
-    case SourceKind::OpenCode:
-        return "opencode";
+    case SourceKind::Antigravity:
+        return "antigravity";
     }
     return "unknown";
 }

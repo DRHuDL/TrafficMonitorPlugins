@@ -30,12 +30,12 @@ inline HistoryColumnLayout CalculateHistoryColumnLayout(int available_width, int
         return result;
     }
 
-    // 合计列使用稳定短表头，将更多横向空间留给多 Agent 构成趋势。
+    // 趋势柱占用剩余宽度;周期列容纳"2026/07/24（五）"与"今日"标记,合计列使用紧凑写法。
     static constexpr std::array<int, HistoryColumnCount> ideal_base{
-        142, 135, 178,
+        152, 76, 190,
     };
     static constexpr std::array<int, HistoryColumnCount> minimum_base{
-        112, 105, 148,
+        112, 62, 120,
     };
 
     std::array<int, HistoryColumnCount> ideal{};

@@ -6,60 +6,131 @@
 #include "Utils.h"
 
 #include <dwmapi.h>
+#include <uxtheme.h>
+#include <windowsx.h>
 
 #include <algorithm>
+// gdiplus.h 依赖 min/max,而工程定义了 NOMINMAX。
+namespace Gdiplus {
+using std::max;
+using std::min;
+} // namespace Gdiplus
+#include <unknwn.h>
+#include <objidl.h>
+#include <gdiplus.h>
+
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <cwchar>
-#include <map>
 
 namespace token_usage {
 namespace {
 
 constexpr wchar_t kWindowClass[] = L"TrafficMonitorTokenUsageHistoryWindow";
 constexpr UINT kDataChangedMessage = WM_APP + 42;
-constexpr int kBaseWindowWidth = 480;
-constexpr int kBaseWindowHeight = 384;
-constexpr int kMinimumWindowWidth = 420;
-constexpr int kMinimumWindowHeight = 330;
-constexpr DWORD kImmersiveDarkModeAttribute = 20;
+constexpr UINT kGetAgentMaskMessage = WM_APP + 43;  // 供 UI 测试读取当前 Agent 选择
+constexpr UINT kGetViewMessage = WM_APP + 44;       // 供 UI 测试读取当前视图
+constexpr UINT kListResizedMessage = WM_APP + 45;
+constexpr UINT kSetThemeMessage = WM_APP + 46;      // 供 UI 测试强制切换主题(wparam: 0 浅色 / 1 深色)
+constexpr UINT_PTR kRefreshTimer = 1;
+constexpr UINT_PTR kShakeTimer = 2;
 
-constexpr COLORREF kAccentColor = RGB(40, 127, 153);
-constexpr COLORREF kAccentDarkColor = RGB(31, 105, 128);
-constexpr COLORREF kPanelColor = RGB(247, 249, 250);
-constexpr COLORREF kTrackColor = RGB(236, 240, 242);
-constexpr COLORREF kGridColor = RGB(211, 218, 222);
-constexpr COLORREF kHeatColor = RGB(35, 135, 166);
-constexpr std::array<COLORREF, kSourceCount> kSourceColors{
-    RGB(28, 134, 167),
-    RGB(215, 147, 46),
-    RGB(75, 155, 109),
+constexpr int kBaseWindowWidth = 520;
+constexpr int kBaseWindowHeight = 424;
+constexpr int kMinimumWindowWidth = 510;
+constexpr int kMinimumWindowHeight = 340;
+
+constexpr DWORD kImmersiveDarkModeAttribute = 20;
+constexpr DWORD kCaptionColorAttribute = 35;
+constexpr DWORD kCaptionTextColorAttribute = 36;
+
+constexpr std::array<const wchar_t*, kSourceCount> kChipNames{L"Codex", L"Claude", L"Antigravity"};
+constexpr std::array<const wchar_t*, kSourceCount> kSourceFullNames{
+    L"Codex", L"Claude Code", L"Antigravity",
 };
-constexpr std::array<const wchar_t*, kSourceCount> kSourceDisplayNames{
-    L"Codex", L"Claude Code", L"OpenCode",
-};
-constexpr std::array<const wchar_t*, 4> kAggregationNames{
-    L"日", L"周", L"月", L"年",
-};
+constexpr std::array<const wchar_t*, 4> kAggregationNames{L"日", L"周", L"月", L"年"};
+constexpr std::array<const wchar_t*, 3> kScaleNames{L"自适应", L"对数", L"线性"};
+constexpr std::array<const wchar_t*, 7> kWeekdayNames{L"周一", L"周二", L"周三", L"周四",
+                                                      L"周五", L"周六", L"周日"};
 
 enum ControlId : int {
-    IdTab = 100,
-    IdAggregation = 101,
-    IdAgent = 102,
     IdScale = 103,
     IdList = 104,
     IdPreviousMonth = 105,
     IdNextMonth = 106,
     IdRefresh = 107,
-    IdClose = 108,
+    IdHome = 108,
     IdAggregationDay = 110,
     IdAggregationWeek,
     IdAggregationMonth,
     IdAggregationYear,
+    IdViewList = 120,
+    IdViewCalendar = 121,
     IdAgentCodex = 200,
     IdAgentClaude,
-    IdAgentOpenCode,
+    IdAgentAntigravity,
 };
+
+// ---------- 配色 ----------
+
+HistoryPalette MakePalette(bool dark) {
+    HistoryPalette p;
+    if (!dark) {
+        p.background = RGB(255, 255, 255);
+        p.surface = RGB(245, 247, 248);
+        p.surface_strong = RGB(232, 236, 238);
+        p.border = RGB(221, 227, 231);
+        p.text = RGB(27, 36, 41);
+        p.muted = RGB(104, 118, 127);
+        p.accent = RGB(28, 134, 167);
+        p.accent_soft = RGB(227, 242, 247);
+        p.segment_track = RGB(238, 241, 243);
+        p.segment_active = RGB(255, 255, 255);
+        p.hover = RGB(240, 244, 246);
+        p.empty_cell = RGB(247, 249, 250);
+        p.rise = RGB(217, 83, 79);
+        p.fall = RGB(58, 157, 93);
+        p.heat_text_mid = RGB(15, 47, 58);
+        p.heat_text_high = RGB(255, 255, 255);
+        p.caption = RGB(243, 245, 246);
+        p.source = {RGB(28, 134, 167), RGB(215, 147, 46), RGB(75, 155, 109)};
+    } else {
+        p.background = RGB(29, 33, 37);
+        p.surface = RGB(38, 43, 48);
+        p.surface_strong = RGB(50, 57, 64);
+        p.border = RGB(54, 62, 69);
+        p.text = RGB(230, 235, 238);
+        p.muted = RGB(142, 154, 163);
+        p.accent = RGB(63, 176, 212);
+        p.accent_soft = RGB(33, 64, 76);
+        p.segment_track = RGB(42, 48, 54);
+        p.segment_active = RGB(59, 68, 76);
+        p.hover = RGB(42, 48, 54);
+        p.empty_cell = RGB(26, 29, 32);
+        p.rise = RGB(240, 116, 111);
+        p.fall = RGB(95, 194, 131);
+        p.heat_text_mid = RGB(255, 255, 255);
+        p.heat_text_high = RGB(8, 23, 29);
+        p.caption = RGB(21, 24, 27);
+        p.source = {RGB(63, 176, 212), RGB(232, 170, 76), RGB(95, 191, 138)};
+    }
+    return p;
+}
+
+bool SystemUsesDarkApps() {
+    DWORD value = 1;
+    DWORD size = sizeof(value);
+    if (RegGetValueW(HKEY_CURRENT_USER,
+                     L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                     L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &value,
+                     &size) == ERROR_SUCCESS) {
+        return value == 0;
+    }
+    return false;
+}
+
+// ---------- 绘制工具 ----------
 
 COLORREF Blend(COLORREF background, COLORREF foreground, double amount) {
     amount = std::clamp(amount, 0.0, 1.0);
@@ -83,6 +154,159 @@ void DrawBorder(HDC dc, const RECT& rect, COLORREF color) {
     DeleteObject(brush);
 }
 
+Gdiplus::Color ToColor(COLORREF color, BYTE alpha = 255) {
+    return Gdiplus::Color(alpha, GetRValue(color), GetGValue(color), GetBValue(color));
+}
+
+void BuildRoundPath(Gdiplus::GraphicsPath& path, float x, float y, float width, float height,
+                    float radius) {
+    const float diameter = std::min({radius * 2.0f, width, height});
+    if (diameter <= 0.5f) {
+        path.AddRectangle(Gdiplus::RectF(x, y, width, height));
+        return;
+    }
+    path.AddArc(x, y, diameter, diameter, 180, 90);
+    path.AddArc(x + width - diameter, y, diameter, diameter, 270, 90);
+    path.AddArc(x + width - diameter, y + height - diameter, diameter, diameter, 0, 90);
+    path.AddArc(x, y + height - diameter, diameter, diameter, 90, 90);
+    path.CloseFigure();
+}
+
+void FillRound(HDC dc, const RECT& rect, int radius, COLORREF color) {
+    Gdiplus::Graphics graphics(dc);
+    graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    Gdiplus::GraphicsPath path;
+    BuildRoundPath(path, static_cast<float>(rect.left), static_cast<float>(rect.top),
+                   static_cast<float>(rect.right - rect.left),
+                   static_cast<float>(rect.bottom - rect.top), static_cast<float>(radius));
+    Gdiplus::SolidBrush brush(ToColor(color));
+    graphics.FillPath(&brush, &path);
+}
+
+void StrokeRound(HDC dc, const RECT& rect, int radius, COLORREF color, float width = 1.0f) {
+    Gdiplus::Graphics graphics(dc);
+    graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    Gdiplus::GraphicsPath path;
+    const float half = width / 2.0f;
+    BuildRoundPath(path, rect.left + half, rect.top + half,
+                   static_cast<float>(rect.right - rect.left) - width,
+                   static_cast<float>(rect.bottom - rect.top) - width,
+                   std::max(0.0f, static_cast<float>(radius) - half));
+    Gdiplus::Pen pen(ToColor(color), width);
+    graphics.DrawPath(&pen, &path);
+}
+
+void FillCircle(HDC dc, float cx, float cy, float radius, COLORREF color) {
+    Gdiplus::Graphics graphics(dc);
+    graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    Gdiplus::SolidBrush brush(ToColor(color));
+    graphics.FillEllipse(&brush, cx - radius, cy - radius, radius * 2, radius * 2);
+}
+
+void StrokeCircle(HDC dc, float cx, float cy, float radius, COLORREF color, float width) {
+    Gdiplus::Graphics graphics(dc);
+    graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    Gdiplus::Pen pen(ToColor(color), width);
+    const float inset = width / 2.0f;
+    graphics.DrawEllipse(&pen, cx - radius + inset, cy - radius + inset,
+                         (radius - inset) * 2, (radius - inset) * 2);
+}
+
+void DrawChevron(HDC dc, const RECT& rect, bool left, COLORREF color, float scale) {
+    Gdiplus::Graphics graphics(dc);
+    graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    Gdiplus::Pen pen(ToColor(color), 1.6f * scale);
+    pen.SetLineCap(Gdiplus::LineCapRound, Gdiplus::LineCapRound, Gdiplus::DashCapRound);
+    pen.SetLineJoin(Gdiplus::LineJoinRound);
+    const float cx = (rect.left + rect.right) / 2.0f;
+    const float cy = (rect.top + rect.bottom) / 2.0f;
+    const float dx = 2.2f * scale;
+    const float dy = 4.0f * scale;
+    const float direction = left ? 1.0f : -1.0f;
+    const Gdiplus::PointF points[3] = {
+        {cx + dx * direction, cy - dy},
+        {cx - dx * direction, cy},
+        {cx + dx * direction, cy + dy},
+    };
+    graphics.DrawLines(&pen, points, 3);
+}
+
+void DrawRefreshIcon(HDC dc, const RECT& rect, COLORREF color, float scale, float angle) {
+    Gdiplus::Graphics graphics(dc);
+    graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    const float cx = (rect.left + rect.right) / 2.0f;
+    const float cy = (rect.top + rect.bottom) / 2.0f;
+    const float radius = 5.6f * scale;
+    graphics.TranslateTransform(cx, cy);
+    graphics.RotateTransform(angle);
+    Gdiplus::Pen pen(ToColor(color), 1.6f * scale);
+    pen.SetLineCap(Gdiplus::LineCapRound, Gdiplus::LineCapRound, Gdiplus::DashCapRound);
+    graphics.DrawArc(&pen, -radius, -radius, radius * 2, radius * 2, 40.0f, 280.0f);
+    constexpr float kPi = 3.14159265f;
+    const float end = 320.0f * kPi / 180.0f;
+    const Gdiplus::PointF tip_base(radius * std::cos(end), radius * std::sin(end));
+    const Gdiplus::PointF tangent(-std::sin(end), std::cos(end));
+    const Gdiplus::PointF normal(std::cos(end), std::sin(end));
+    const float size = 3.3f * scale;
+    const Gdiplus::PointF points[3] = {
+        {tip_base.X + tangent.X * size * 1.5f, tip_base.Y + tangent.Y * size * 1.5f},
+        {tip_base.X + normal.X * size, tip_base.Y + normal.Y * size},
+        {tip_base.X - normal.X * size, tip_base.Y - normal.Y * size},
+    };
+    Gdiplus::SolidBrush brush(ToColor(color));
+    graphics.FillPolygon(&brush, points, 3);
+}
+
+void DrawLabel(HDC dc, HFONT font, COLORREF color, RECT rect, UINT flags,
+               const std::wstring& text) {
+    const auto old_font = SelectObject(dc, font);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, color);
+    DrawTextW(dc, text.c_str(), -1, &rect, flags | DT_NOPREFIX | DT_SINGLELINE);
+    SelectObject(dc, old_font);
+}
+
+int TextWidth(HDC dc, HFONT font, const std::wstring& text) {
+    const auto old_font = SelectObject(dc, font);
+    SIZE extent{};
+    GetTextExtentPoint32W(dc, text.c_str(), static_cast<int>(text.size()), &extent);
+    SelectObject(dc, old_font);
+    return extent.cx;
+}
+
+// 双缓冲:先画到内存位图,析构时一次性拷回,避免闪烁。区域必须从 (0,0) 起(客户区/按钮)。
+class BufferedPaint {
+public:
+    BufferedPaint(HDC target, const RECT& area) : target_(target), area_(area) {
+        width_ = std::max<LONG>(1, area.right - area.left);
+        height_ = std::max<LONG>(1, area.bottom - area.top);
+        dc_ = CreateCompatibleDC(target);
+        bitmap_ = CreateCompatibleBitmap(target, width_, height_);
+        old_bitmap_ = SelectObject(dc_, bitmap_);
+    }
+    ~BufferedPaint() {
+        BitBlt(target_, area_.left, area_.top, width_, height_, dc_, area_.left, area_.top,
+               SRCCOPY);
+        SelectObject(dc_, old_bitmap_);
+        DeleteObject(bitmap_);
+        DeleteDC(dc_);
+    }
+    BufferedPaint(const BufferedPaint&) = delete;
+    BufferedPaint& operator=(const BufferedPaint&) = delete;
+    HDC dc() const {
+        return dc_;
+    }
+
+private:
+    HDC target_{};
+    RECT area_{};
+    LONG width_{};
+    LONG height_{};
+    HDC dc_{};
+    HBITMAP bitmap_{};
+    HGDIOBJ old_bitmap_{};
+};
+
 std::wstring WindowText(HWND control) {
     const int length = GetWindowTextLengthW(control);
     std::wstring text(static_cast<std::size_t>(std::max(length, 0)) + 1, L'\0');
@@ -90,6 +314,8 @@ std::wstring WindowText(HWND control) {
     text.resize(static_cast<std::size_t>(std::max(length, 0)));
     return text;
 }
+
+// ---------- 日期工具 ----------
 
 int DaysInMonth(int year, int month) {
     static constexpr std::array<int, 12> days{31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
@@ -109,20 +335,40 @@ int MondayBasedWeekday(int year, int month, int day) {
     return (sunday_based + 6) % 7;
 }
 
-double DisplayRatio(std::uint64_t value, std::uint64_t maximum, bool logarithmic) {
-    if (value == 0 || maximum == 0) {
-        return 0.0;
-    }
-    if (logarithmic) {
-        return std::log1p(static_cast<double>(value)) / std::log1p(static_cast<double>(maximum));
-    }
-    return static_cast<double>(value) / static_cast<double>(maximum);
+std::string DayKey(int year, int month, int day) {
+    char buffer[16]{};
+    sprintf_s(buffer, "%04d-%02d-%02d", year, month, day);
+    return buffer;
 }
 
-std::wstring DayKey(int year, int month, int day) {
-    wchar_t buffer[16]{};
-    swprintf_s(buffer, L"%04d-%02d-%02d", year, month, day);
-    return buffer;
+bool ParseDayKey(const std::string& key, int& year, int& month, int& day) {
+    return key.size() == 10 && sscanf_s(key.c_str(), "%d-%d-%d", &year, &month, &day) == 3;
+}
+
+std::string PreviousDayKey(const std::string& key) {
+    int year = 0;
+    int month = 0;
+    int day = 0;
+    if (!ParseDayKey(key, year, month, day)) {
+        return {};
+    }
+    if (--day < 1) {
+        if (--month < 1) {
+            month = 12;
+            --year;
+        }
+        day = DaysInMonth(year, month);
+    }
+    return DayKey(year, month, day);
+}
+
+std::uint64_t Percentile95(std::vector<std::uint64_t> values) {
+    values.erase(std::remove(values.begin(), values.end(), std::uint64_t{0}), values.end());
+    if (values.empty()) {
+        return 0;
+    }
+    std::sort(values.begin(), values.end());
+    return values[std::min(values.size() - 1, static_cast<std::size_t>(values.size() * 0.95))];
 }
 
 int InitialDpi(HWND owner) {
@@ -154,27 +400,15 @@ HistoryWindow::HistoryWindow(HINSTANCE module, SnapshotProvider snapshot_provide
     tab_index_ = std::clamp(preference_reader_("history_tab", 0), 0, 1);
     aggregation_index_ = std::clamp(preference_reader_("history_aggregation", 0), 0, 3);
     agent_mask_ = NormalizeAgentMask(preference_reader_("history_agent_mask", kDefaultAgentMask));
-    scale_index_ = std::clamp(preference_reader_("history_scale", 0), 0, 1);
+    // 比例含义已变(0=自适应 1=对数 2=线性),使用新键避免误读旧值。
+    scale_index_ = std::clamp(preference_reader_("history_scale_v2", 0), 0, 2);
     const auto now = GetLocalDateTime(UtcNowMs());
-    calendar_year_ = preference_reader_("calendar_year", now.year);
-    calendar_month_ = preference_reader_("calendar_month", now.month);
-    if (calendar_year_ < 1970 || calendar_year_ > 9999 || calendar_month_ < 1 ||
-        calendar_month_ > 12) {
-        calendar_year_ = now.year;
-        calendar_month_ = now.month;
-    }
+    calendar_year_ = now.year;
+    calendar_month_ = now.month;
 }
 
 HistoryWindow::~HistoryWindow() {
-    if (font_ != nullptr) {
-        DeleteObject(font_);
-    }
-    if (value_font_ != nullptr) {
-        DeleteObject(value_font_);
-    }
-    if (calendar_font_ != nullptr) {
-        DeleteObject(calendar_font_);
-    }
+    DestroyFonts();
 }
 
 void HistoryWindow::Show(HWND owner) {
@@ -184,7 +418,7 @@ void HistoryWindow::Show(HWND owner) {
         return;
     }
 
-    INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_TAB_CLASSES | ICC_LISTVIEW_CLASSES};
+    INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_LISTVIEW_CLASSES | ICC_WIN95_CLASSES};
     InitCommonControlsEx(&controls);
 
     WNDCLASSEXW window_class{sizeof(window_class)};
@@ -193,7 +427,7 @@ void HistoryWindow::Show(HWND owner) {
     window_class.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     window_class.hIcon = LoadIconW(module_, MAKEINTRESOURCEW(IDI_HISTORY_STATISTICS));
     window_class.hIconSm = window_class.hIcon;
-    window_class.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    window_class.hbrBackground = nullptr;
     window_class.lpszClassName = kWindowClass;
     RegisterClassExW(&window_class);
 
@@ -221,12 +455,10 @@ void HistoryWindow::Show(HWND owner) {
     }
 
     const auto window = CreateWindowExW(
-        WS_EX_CONTROLPARENT, kWindowClass, L"历史 Token 统计", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-        x, y, width, height, owner, nullptr, module_, this);
+        WS_EX_CONTROLPARENT, kWindowClass, L"历史 Token 统计",
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_CLIPSIBLINGS, x, y, width, height, owner,
+        nullptr, module_, this);
     if (window != nullptr) {
-        const BOOL dark_title = TRUE;
-        DwmSetWindowAttribute(window, kImmersiveDarkModeAttribute, &dark_title,
-                              sizeof(dark_title));
         ShowWindow(window, SW_SHOW);
         UpdateWindow(window);
         SetForegroundWindow(window);
@@ -251,16 +483,85 @@ LRESULT CALLBACK HistoryWindow::WindowProc(HWND window, UINT message, WPARAM wpa
                                : instance->HandleMessage(message, wparam, lparam);
 }
 
-LRESULT HistoryWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam) {
+LRESULT CALLBACK HistoryWindow::ListSubclassProc(HWND window, UINT message, WPARAM wparam,
+                                                 LPARAM lparam, UINT_PTR id, DWORD_PTR data) {
+    if (message == WM_NCDESTROY) {
+        RemoveWindowSubclass(window, ListSubclassProc, id);
+        return DefSubclassProc(window, message, wparam, lparam);
+    }
+    auto* instance = reinterpret_cast<HistoryWindow*>(data);
+    return instance->HandleListMessage(window, message, wparam, lparam);
+}
+
+LRESULT HistoryWindow::HandleListMessage(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    const LRESULT result = DefSubclassProc(window, message, wparam, lparam);
     switch (message) {
-    case WM_CREATE:
-        dpi_ = static_cast<int>(GetDpiForWindow(window_.load()));
+    case WM_MOUSEMOVE: {
+        if (!tracking_mouse_) {
+            TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, window, 0};
+            tracking_mouse_ = TrackMouseEvent(&track) != FALSE;
+        }
+        POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+        LVHITTESTINFO hit{};
+        hit.pt = point;
+        const int row = ListView_HitTest(window, &hit);
+        ClientToScreen(window, &point);
+        SetHotRow(row, point);
+        break;
+    }
+    case WM_MOUSELEAVE:
+        tracking_mouse_ = false;
+        SetHotRow(-1, POINT{});
+        break;
+    case WM_MOUSEWHEEL:
+    case WM_VSCROLL:
+    case WM_KEYDOWN:
+        HideTip();
+        break;
+    case WM_SIZE:
+        PostMessageW(window_.load(), kListResizedMessage, 0, 0);
+        break;
+    default:
+        break;
+    }
+    return result;
+}
+
+LRESULT HistoryWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam) {
+    const auto window = window_.load();
+    switch (message) {
+    case WM_CREATE: {
+        dpi_ = static_cast<int>(GetDpiForWindow(window));
+        Gdiplus::GdiplusStartupInput startup_input;
+        Gdiplus::GdiplusStartup(&gdiplus_token_, &startup_input, nullptr);
+        dark_ = SystemUsesDarkApps();
+        palette_ = MakePalette(dark_);
+        CreateFonts();
         CreateControls();
+        ApplyTheme();
         RefreshView();
         LayoutControls();
         return 0;
+    }
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT paint{};
+        const auto dc = BeginPaint(window, &paint);
+        RECT client{};
+        GetClientRect(window, &client);
+        {
+            BufferedPaint buffer(dc, client);
+            Paint(buffer.dc(), client);
+        }
+        EndPaint(window, &paint);
+        return 0;
+    }
     case WM_SIZE:
         LayoutControls();
+        return 0;
+    case kListResizedMessage:
+        LayoutListColumns();
         return 0;
     case WM_GETMINMAXINFO: {
         auto* info = reinterpret_cast<MINMAXINFO*>(lparam);
@@ -271,68 +572,56 @@ LRESULT HistoryWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam)
     case WM_DPICHANGED: {
         dpi_ = HIWORD(wparam);
         const auto* suggested = reinterpret_cast<RECT*>(lparam);
-        SetWindowPos(window_.load(), nullptr, suggested->left, suggested->top,
+        SetWindowPos(window, nullptr, suggested->left, suggested->top,
                      suggested->right - suggested->left, suggested->bottom - suggested->top,
                      SWP_NOZORDER | SWP_NOACTIVATE);
-        if (font_ != nullptr) {
-            DeleteObject(font_);
-        }
-        if (value_font_ != nullptr) {
-            DeleteObject(value_font_);
-        }
-        if (calendar_font_ != nullptr) {
-            DeleteObject(calendar_font_);
-        }
-        font_ = CreateFontW(-MulDiv(9, dpi_, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-        value_font_ = CreateFontW(-MulDiv(8, dpi_, 72), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
-                                  DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                                  CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-        calendar_font_ = CreateFontW(-MulDiv(7, dpi_, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                                     DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                                     CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-        for (const HWND control : {tab_, aggregation_label_, agent_label_, agent_button_, scale_label_,
-                                   scale_combo_, list_, previous_month_, month_title_, next_month_,
-                                   refresh_button_, close_button_, status_}) {
-            ApplyFont(control);
-        }
-        for (const auto control : aggregation_buttons_) {
-            ApplyFont(control);
-        }
+        DestroyFonts();
+        CreateFonts();
+        SendMessageW(list_, WM_SETFONT, reinterpret_cast<WPARAM>(font_), TRUE);
+        SendMessageW(tip_, WM_SETFONT, reinterpret_cast<WPARAM>(font_), TRUE);
+        SendMessageW(button_tips_, WM_SETFONT, reinterpret_cast<WPARAM>(font_), TRUE);
+        RebuildRowImageList();
         LayoutControls();
         return 0;
     }
-    case WM_COMMAND:
-        switch (LOWORD(wparam)) {
+    case WM_SETTINGCHANGE:
+        if (lparam != 0 &&
+            wcscmp(reinterpret_cast<const wchar_t*>(lparam), L"ImmersiveColorSet") == 0) {
+            dark_ = SystemUsesDarkApps();
+            palette_ = MakePalette(dark_);
+            ApplyTheme();
+        }
+        break;
+    case WM_COMMAND: {
+        const int id = LOWORD(wparam);
+        switch (id) {
+        case IdViewList:
+        case IdViewCalendar:
+            SetView(id - IdViewList);
+            return 0;
         case IdAggregationDay:
         case IdAggregationWeek:
         case IdAggregationMonth:
         case IdAggregationYear:
-            aggregation_index_ = LOWORD(wparam) - IdAggregationDay;
+            aggregation_index_ = id - IdAggregationDay;
             SavePreference("history_aggregation", aggregation_index_);
             for (const auto button : aggregation_buttons_) {
-                InvalidateRect(button, nullptr, TRUE);
+                InvalidateRect(button, nullptr, FALSE);
             }
             RefreshList();
             return 0;
-        case IdAgent:
-            if (HIWORD(wparam) == BN_CLICKED) {
-                ShowAgentMenu();
-            }
-            return 0;
         case IdAgentCodex:
         case IdAgentClaude:
-        case IdAgentOpenCode:
-            ToggleAgent(static_cast<std::size_t>(LOWORD(wparam) - IdAgentCodex));
+        case IdAgentAntigravity:
+            ToggleAgent(static_cast<std::size_t>(id - IdAgentCodex));
             return 0;
         case IdScale:
-            if (HIWORD(wparam) == CBN_SELCHANGE) {
-                scale_index_ = static_cast<int>(SendMessageW(scale_combo_, CB_GETCURSEL, 0, 0));
-                SavePreference("history_scale", scale_index_);
-                InvalidateRect(list_, nullptr, TRUE);
-                InvalidateRect(window_.load(), &calendar_rect_, TRUE);
-            }
+            scale_index_ = (scale_index_ + 1) % 3;
+            SavePreference("history_scale_v2", scale_index_);
+            SetWindowTextW(scale_button_, (std::wstring(L"趋势比例:") + kScaleNames[scale_index_]).c_str());
+            InvalidateRect(scale_button_, nullptr, FALSE);
+            InvalidateRect(list_, nullptr, TRUE);
+            InvalidateRect(window, &calendar_rect_, FALSE);
             return 0;
         case IdPreviousMonth:
             ChangeMonth(-1);
@@ -340,276 +629,342 @@ LRESULT HistoryWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam)
         case IdNextMonth:
             ChangeMonth(1);
             return 0;
+        case IdHome:
+            GoToCurrentMonth();
+            return 0;
         case IdRefresh:
             refresh_action_();
-            return 0;
-        case IdClose:
-            DestroyWindow(window_.load());
             return 0;
         default:
             break;
         }
         break;
+    }
     case WM_DRAWITEM:
         DrawOwnerControl(reinterpret_cast<const DRAWITEMSTRUCT*>(lparam));
         return TRUE;
-    case WM_CTLCOLORSTATIC: {
-        const auto control = reinterpret_cast<HWND>(lparam);
-        if (control == aggregation_label_ || control == agent_label_ || control == scale_label_ ||
-            control == month_title_ || control == status_) {
-            const auto dc = reinterpret_cast<HDC>(wparam);
-            SetBkMode(dc, TRANSPARENT);
-            return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_WINDOW));
-        }
-        break;
-    }
     case WM_NOTIFY: {
         const auto* header = reinterpret_cast<NMHDR*>(lparam);
-        if (header->hwndFrom == tab_ && header->code == TCN_SELCHANGE) {
-            SetView(TabCtrl_GetCurSel(tab_));
-            return 0;
-        }
         if (header->hwndFrom == list_ && header->code == NM_CUSTOMDRAW) {
-            return DrawListItem(reinterpret_cast<NMLVCUSTOMDRAW*>(lparam));
+            return DrawListRow(reinterpret_cast<NMLVCUSTOMDRAW*>(lparam));
         }
         break;
     }
-    case WM_PAINT: {
-        PAINTSTRUCT paint{};
-        const auto dc = BeginPaint(window_.load(), &paint);
-        if (tab_index_ == 0) {
-            DrawSummary(dc);
-        } else {
-            DrawCalendar(dc);
+    case WM_MOUSEMOVE: {
+        if (!tracking_mouse_) {
+            TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, window, 0};
+            tracking_mouse_ = TrackMouseEvent(&track) != FALSE;
         }
-        EndPaint(window_.load(), &paint);
+        UpdateHover(POINT{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)});
         return 0;
     }
+    case WM_MOUSELEAVE:
+        tracking_mouse_ = false;
+        if (!hot_day_.empty()) {
+            hot_day_.clear();
+            InvalidateRect(window, &calendar_rect_, FALSE);
+        }
+        HideTip();
+        return 0;
+    case WM_LBUTTONDOWN:
+        if (tab_index_ == 1) {
+            const auto key = CalendarHitTest(POINT{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)});
+            if (!key.empty()) {
+                selected_day_ = key == selected_day_ ? std::string{} : key;
+                InvalidateRect(window, &calendar_rect_, FALSE);
+                InvalidateRect(window, &footer_rect_, FALSE);
+            }
+        }
+        return 0;
+    case WM_TIMER:
+        if (wparam == kRefreshTimer) {
+            refresh_angle_ = std::fmod(refresh_angle_ + 20.0f, 360.0f);
+            InvalidateRect(refresh_button_, nullptr, FALSE);
+        } else if (wparam == kShakeTimer) {
+            bool active = false;
+            for (std::size_t index = 0; index < kSourceCount; ++index) {
+                auto& frame = chip_shake_[index];
+                if (frame <= 0) {
+                    continue;
+                }
+                --frame;
+                const int offset = frame == 0 ? 0 : ((frame / 2) % 2 == 0 ? -Scale(3) : Scale(3));
+                const RECT& base = chip_rects_[index];
+                SetWindowPos(chip_buttons_[index], nullptr, base.left + offset, base.top, 0, 0,
+                             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                active = active || frame > 0;
+            }
+            if (!active) {
+                KillTimer(window, kShakeTimer);
+            }
+        }
+        return 0;
     case kDataChangedMessage:
         RefreshView();
         return 0;
+    case kGetAgentMaskMessage:
+        return agent_mask_;
+    case kGetViewMessage:
+        return tab_index_;
+    case kSetThemeMessage:
+        dark_ = wparam != 0;
+        palette_ = MakePalette(dark_);
+        ApplyTheme();
+        return 0;
     case WM_CLOSE:
-        DestroyWindow(window_.load());
+        DestroyWindow(window);
         return 0;
     case WM_DESTROY:
+        KillTimer(window, kRefreshTimer);
+        KillTimer(window, kShakeTimer);
         rows_.clear();
         snapshot_.reset();
         owner_ = nullptr;
+        DestroyFonts();
+        if (gdiplus_token_ != 0) {
+            Gdiplus::GdiplusShutdown(gdiplus_token_);
+            gdiplus_token_ = 0;
+        }
         window_.store(nullptr);
         return 0;
     default:
         break;
     }
-    return DefWindowProcW(window_.load(), message, wparam, lparam);
+    return DefWindowProcW(window, message, wparam, lparam);
+}
+
+void HistoryWindow::CreateFonts() {
+    const auto make = [this](int pixels, int weight) {
+        return CreateFontW(-MulDiv(pixels, dpi_, 96), 0, 0, 0, weight, FALSE, FALSE, FALSE,
+                           DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                           CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    };
+    font_ = make(12, FW_NORMAL);
+    font_semibold_ = make(12, FW_SEMIBOLD);
+    font_small_ = make(11, FW_NORMAL);
+    font_tiny_ = make(10, FW_NORMAL);
+    font_kpi_ = make(17, FW_SEMIBOLD);
+}
+
+void HistoryWindow::DestroyFonts() {
+    for (HFONT* font : {&font_, &font_semibold_, &font_small_, &font_tiny_, &font_kpi_}) {
+        if (*font != nullptr) {
+            DeleteObject(*font);
+            *font = nullptr;
+        }
+    }
 }
 
 void HistoryWindow::CreateControls() {
     const auto parent = window_.load();
-    font_ = CreateFontW(-MulDiv(9, dpi_, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-    value_font_ = CreateFontW(-MulDiv(8, dpi_, 72), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
-                              DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                              CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-    calendar_font_ = CreateFontW(-MulDiv(7, dpi_, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                                 CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-
-    tab_ = CreateWindowExW(0, WC_TABCONTROLW, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                           0, 0, 0, 0, parent, reinterpret_cast<HMENU>(IdTab), module_, nullptr);
-    TCITEMW tab_item{TCIF_TEXT};
-    tab_item.pszText = const_cast<wchar_t*>(L"列表视图");
-    TabCtrl_InsertItem(tab_, 0, &tab_item);
-    tab_item.pszText = const_cast<wchar_t*>(L"日历视图");
-    TabCtrl_InsertItem(tab_, 1, &tab_item);
-    TabCtrl_SetCurSel(tab_, tab_index_);
-
-    aggregation_label_ = CreateWindowExW(0, L"STATIC", L"统计方式:",
-                                         WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE,
-                                         0, 0, 0, 0, parent, nullptr, module_, nullptr);
-    for (std::size_t index = 0; index < aggregation_buttons_.size(); ++index) {
-        aggregation_buttons_[index] = CreateWindowExW(
-            0, L"BUTTON", kAggregationNames[index],
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-            0, 0, 0, 0, parent,
-            reinterpret_cast<HMENU>(static_cast<INT_PTR>(
-                IdAggregationDay + static_cast<int>(index))), module_, nullptr);
-    }
-
-    agent_label_ = CreateWindowExW(0, L"STATIC", L"Agent:",
-                                   WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE,
-                                   0, 0, 0, 0, parent, nullptr, module_, nullptr);
-    agent_button_ = CreateWindowExW(0, L"BUTTON", L"",
-                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-                                    0, 0, 0, 0, parent, reinterpret_cast<HMENU>(IdAgent),
-                                    module_, nullptr);
-
-    scale_label_ = CreateWindowExW(0, L"STATIC", L"图表比例:",
-                                   WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE,
-                                   0, 0, 0, 0, parent, nullptr, module_, nullptr);
-    scale_combo_ = CreateWindowExW(0, WC_COMBOBOXW, L"",
-                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
-                                   0, 0, 0, 0, parent, reinterpret_cast<HMENU>(IdScale), module_, nullptr);
-    SendMessageW(scale_combo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"对数"));
-    SendMessageW(scale_combo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"线性"));
-    SendMessageW(scale_combo_, CB_SETCURSEL, scale_index_, 0);
-
-    list_ = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
-                            WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL |
-                                LVS_SHOWSELALWAYS,
-                            0, 0, 0, 0, parent, reinterpret_cast<HMENU>(IdList), module_, nullptr);
-    ListView_SetExtendedListViewStyle(list_, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER |
-                                                LVS_EX_LABELTIP);
-    const std::array<const wchar_t*, HistoryColumnCount> columns{
-        L"周期", L"Token 合计", L"构成与趋势",
+    const auto make_button = [&](const wchar_t* text, int id) {
+        return CreateWindowExW(0, L"BUTTON", text,
+                               WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 0, 0,
+                               parent, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), module_,
+                               nullptr);
     };
-    for (int index = 0; index < static_cast<int>(columns.size()); ++index) {
-        LVCOLUMNW column{LVCF_TEXT | LVCF_WIDTH | LVCF_FMT};
-        column.pszText = const_cast<wchar_t*>(columns[static_cast<std::size_t>(index)]);
-        column.cx = Scale(100);
-        column.fmt = index == HistoryPeriodColumn || index == HistoryChartColumn
-                         ? LVCFMT_LEFT
-                         : LVCFMT_RIGHT;
-        ListView_InsertColumn(list_, index, &column);
-    }
 
-    previous_month_ = CreateWindowExW(0, L"BUTTON", L"<", WS_CHILD | WS_TABSTOP,
-                                      0, 0, 0, 0, parent, reinterpret_cast<HMENU>(IdPreviousMonth),
-                                      module_, nullptr);
-    month_title_ = CreateWindowExW(0, L"STATIC", L"",
-                                    WS_CHILD | SS_CENTER | SS_CENTERIMAGE | SS_ENDELLIPSIS,
-                                    0, 0, 0, 0, parent, nullptr, module_, nullptr);
-    next_month_ = CreateWindowExW(0, L"BUTTON", L">", WS_CHILD | WS_TABSTOP,
-                                  0, 0, 0, 0, parent, reinterpret_cast<HMENU>(IdNextMonth),
-                                  module_, nullptr);
-    refresh_button_ = CreateWindowExW(0, L"BUTTON", L"立即刷新",
-                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                                      0, 0, 0, 0, parent, reinterpret_cast<HMENU>(IdRefresh),
-                                      module_, nullptr);
-    close_button_ = CreateWindowExW(0, L"BUTTON", L"关闭",
-                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-                                    0, 0, 0, 0, parent, reinterpret_cast<HMENU>(IdClose),
-                                    module_, nullptr);
-    status_ = CreateWindowExW(0, L"STATIC", L"",
-                              WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS,
-                              0, 0, 0, 0, parent, nullptr, module_, nullptr);
+    view_buttons_[0] = make_button(L"列表", IdViewList);
+    view_buttons_[1] = make_button(L"日历", IdViewCalendar);
+    for (std::size_t index = 0; index < aggregation_buttons_.size(); ++index) {
+        aggregation_buttons_[index] =
+            make_button(kAggregationNames[index], IdAggregationDay + static_cast<int>(index));
+    }
+    for (std::size_t index = 0; index < kSourceCount; ++index) {
+        chip_buttons_[index] =
+            make_button(kChipNames[index], IdAgentCodex + static_cast<int>(index));
+    }
+    previous_month_ = make_button(L"上个月", IdPreviousMonth);
+    next_month_ = make_button(L"下个月", IdNextMonth);
+    refresh_button_ = make_button(L"立即刷新", IdRefresh);
+    scale_button_ = make_button(L"", IdScale);
+    SetWindowTextW(scale_button_, (std::wstring(L"趋势比例:") + kScaleNames[scale_index_]).c_str());
+    home_button_ = make_button(L"回到本月", IdHome);
 
-    for (const HWND control : {tab_, aggregation_label_, agent_label_, agent_button_, scale_label_,
-                               scale_combo_, list_, previous_month_, month_title_, next_month_,
-                               refresh_button_, close_button_, status_}) {
-        ApplyFont(control);
-    }
-    for (const auto control : aggregation_buttons_) {
-        ApplyFont(control);
-    }
-    UpdateAgentControls();
+    list_ = CreateWindowExW(0, WC_LISTVIEWW, L"",
+                            WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL |
+                                LVS_SHOWSELALWAYS | LVS_NOCOLUMNHEADER,
+                            0, 0, 0, 0, parent, reinterpret_cast<HMENU>(IdList), module_, nullptr);
+    ListView_SetExtendedListViewStyle(list_, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    LVCOLUMNW column{LVCF_WIDTH};
+    column.cx = Scale(300);
+    ListView_InsertColumn(list_, 0, &column);
+    SendMessageW(list_, WM_SETFONT, reinterpret_cast<WPARAM>(font_), TRUE);
+    SetWindowSubclass(list_, ListSubclassProc, 1, reinterpret_cast<DWORD_PTR>(this));
+    RebuildRowImageList();
+
+    // 悬停明细:跟随鼠标的跟踪式 Tooltip。
+    tip_ = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
+                           WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP, CW_USEDEFAULT, CW_USEDEFAULT,
+                           CW_USEDEFAULT, CW_USEDEFAULT, parent, nullptr, module_, nullptr);
+    TTTOOLINFOW tool{sizeof(tool)};
+    tool.uFlags = TTF_TRACK | TTF_ABSOLUTE;
+    tool.hwnd = parent;
+    tool.uId = 1;
+    tool.lpszText = const_cast<wchar_t*>(L"");
+    SendMessageW(tip_, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&tool));
+    SendMessageW(tip_, TTM_SETMAXTIPWIDTH, 0, Scale(300));
+    SendMessageW(tip_, WM_SETFONT, reinterpret_cast<WPARAM>(font_), TRUE);
+
+    // 工具栏按钮提示。
+    button_tips_ = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
+                                   WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP, CW_USEDEFAULT,
+                                   CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, parent, nullptr,
+                                   module_, nullptr);
+    const auto add_tip = [&](HWND control, const wchar_t* text) {
+        TTTOOLINFOW info{sizeof(info)};
+        info.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+        info.hwnd = parent;
+        info.uId = reinterpret_cast<UINT_PTR>(control);
+        info.lpszText = const_cast<wchar_t*>(text);
+        SendMessageW(button_tips_, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&info));
+    };
+    add_tip(refresh_button_, L"立即刷新");
+    add_tip(previous_month_, L"上个月");
+    add_tip(next_month_, L"下个月");
+    add_tip(scale_button_, L"点击切换趋势比例:自适应 / 对数 / 线性");
+    add_tip(chip_buttons_[0], L"Codex(点击显示/隐藏)");
+    add_tip(chip_buttons_[1], L"Claude Code(点击显示/隐藏)");
+    add_tip(chip_buttons_[2], L"Antigravity(点击显示/隐藏)");
+    SendMessageW(button_tips_, WM_SETFONT, reinterpret_cast<WPARAM>(font_), TRUE);
+
     SetView(tab_index_);
+}
+
+void HistoryWindow::RebuildRowImageList() {
+    if (list_ == nullptr) {
+        return;
+    }
+    // 空图像列表仅用于撑开行高。
+    const auto images = ImageList_Create(1, Scale(25), ILC_COLOR32, 1, 0);
+    const auto previous = ListView_SetImageList(list_, images, LVSIL_SMALL);
+    if (previous != nullptr) {
+        ImageList_Destroy(previous);
+    }
+}
+
+void HistoryWindow::ApplyTheme() {
+    const auto window = window_.load();
+    if (window == nullptr) {
+        return;
+    }
+    const BOOL dark = dark_ ? TRUE : FALSE;
+    DwmSetWindowAttribute(window, kImmersiveDarkModeAttribute, &dark, sizeof(dark));
+    const COLORREF caption = palette_.caption;
+    DwmSetWindowAttribute(window, kCaptionColorAttribute, &caption, sizeof(caption));
+    const COLORREF caption_text = palette_.text;
+    DwmSetWindowAttribute(window, kCaptionTextColorAttribute, &caption_text, sizeof(caption_text));
+
+    if (list_ != nullptr) {
+        SetWindowTheme(list_, dark_ ? L"DarkMode_Explorer" : L"Explorer", nullptr);
+        ListView_SetBkColor(list_, palette_.background);
+        ListView_SetTextBkColor(list_, palette_.background);
+        ListView_SetTextColor(list_, palette_.text);
+    }
+    for (const HWND tip : {tip_, button_tips_}) {
+        if (tip == nullptr) {
+            continue;
+        }
+        // 关闭视觉样式后 Tooltip 才允许自定义颜色。
+        SetWindowTheme(tip, L"", L"");
+        SendMessageW(tip, TTM_SETTIPBKCOLOR, palette_.surface, 0);
+        SendMessageW(tip, TTM_SETTIPTEXTCOLOR, palette_.text, 0);
+    }
+    RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_ERASE);
 }
 
 void HistoryWindow::LayoutControls() {
     const auto parent = window_.load();
-    if (parent == nullptr || tab_ == nullptr) {
+    if (parent == nullptr || list_ == nullptr) {
         return;
     }
     RECT client{};
     GetClientRect(parent, &client);
-    const int client_right = static_cast<int>(client.right);
-    const int client_bottom = static_cast<int>(client.bottom);
-    const int margin = Scale(10);
-    const int tab_height = Scale(29);
-    const int control_height = Scale(25);
-    const int row_gap = Scale(5);
-    const int group_gap = Scale(11);
-    const int label_gap = Scale(4);
-    const int toolbar_y = margin + tab_height + Scale(7);
-    const int second_row_y = toolbar_y + control_height + row_gap;
+    const int width = static_cast<int>(client.right);
+    const int height = static_cast<int>(client.bottom);
+    const int margin = Scale(12);
+    const int bar_height = Scale(38);
+    const int button_height = Scale(24);
+    const int pad = Scale(2);
+    const int center_y = bar_height / 2;
+    const int button_top = center_y - button_height / 2;
 
-    const int aggregation_label_width = Scale(58);
-    const int aggregation_segment_width = Scale(25);
-    const int aggregation_width = aggregation_segment_width *
-                                  static_cast<int>(aggregation_buttons_.size());
-    const int agent_label_width = Scale(43);
-    const int scale_label_width = Scale(62);
-    const int scale_width = Scale(84);
+    int x = margin;
+    const int view_width = Scale(38);
+    view_track_ = RECT{x, button_top - pad, x + view_width * 2 + pad * 2, button_top + button_height + pad};
+    for (int index = 0; index < 2; ++index) {
+        MoveWindow(view_buttons_[static_cast<std::size_t>(index)], x + pad + index * view_width,
+                   button_top, view_width, button_height, TRUE);
+    }
+    x = view_track_.right + Scale(8);
 
-    const int aggregation_x = margin + aggregation_label_width + label_gap;
-    const int agent_x = aggregation_x + aggregation_width + group_gap;
+    const int aggregation_width = Scale(26);
+    aggregation_track_ = RECT{x, button_top - pad, x + aggregation_width * 4 + pad * 2,
+                              button_top + button_height + pad};
+    for (int index = 0; index < 4; ++index) {
+        MoveWindow(aggregation_buttons_[static_cast<std::size_t>(index)],
+                   x + pad + index * aggregation_width, button_top, aggregation_width,
+                   button_height, TRUE);
+    }
+    const int nav_button = Scale(24);
+    const int title_width = Scale(76);
+    MoveWindow(previous_month_, x, button_top, nav_button, button_height, TRUE);
+    month_title_rect_ = RECT{x + nav_button, button_top, x + nav_button + title_width,
+                             button_top + button_height};
+    MoveWindow(next_month_, month_title_rect_.right, button_top, nav_button, button_height, TRUE);
 
-    const int previous_width = Scale(32);
-    const int month_gap = Scale(7);
-    const int maximum_month_width = Scale(250);
-    const int available_month_width =
-        std::max(Scale(130), client_right - margin * 2 - previous_width * 2 - month_gap * 2);
-    const int month_title_width = std::min(maximum_month_width, available_month_width);
-    const int month_group_width = previous_width * 2 + month_gap * 2 + month_title_width;
-    const int previous_x = std::max(margin, (client_right - month_group_width) / 2);
-    const int month_title_x = previous_x + previous_width + month_gap;
-    const int next_x = month_title_x + month_title_width + month_gap;
+    const int refresh_size = Scale(28);
+    MoveWindow(refresh_button_, width - margin - refresh_size, center_y - refresh_size / 2,
+               refresh_size, refresh_size, TRUE);
 
-    int scale_x = margin;
-    int scale_y = second_row_y;
-    int visible_agent_x = agent_x;
-    int visible_agent_y = toolbar_y;
-    int visible_agent_width = std::max(
-        Scale(100), client_right - margin - visible_agent_x - agent_label_width - label_gap);
-    if (tab_index_ == 1) {
-        visible_agent_x = margin;
-        visible_agent_y = second_row_y;
-        const int available_agent_width = client_right - margin * 2 - agent_label_width -
-                                          label_gap - Scale(10) - scale_label_width -
-                                          label_gap - scale_width;
-        visible_agent_width = std::clamp(available_agent_width, Scale(120), Scale(205));
-        scale_x = visible_agent_x + agent_label_width + label_gap + visible_agent_width + Scale(10);
+    // Agent 筛选标签靠右排列,宽度按文字实测。
+    int right = width - margin - refresh_size - Scale(6);
+    const auto dc = GetDC(parent);
+    const int chip_height = Scale(24);
+    for (int index = static_cast<int>(kSourceCount) - 1; index >= 0; --index) {
+        const auto slot = static_cast<std::size_t>(index);
+        const int chip_width = Scale(6 + 7 + 4 + 7) + TextWidth(dc, font_, kChipNames[slot]);
+        const int left = right - chip_width;
+        chip_rects_[slot] = RECT{left, center_y - chip_height / 2, left + chip_width,
+                                 center_y - chip_height / 2 + chip_height};
+        MoveWindow(chip_buttons_[slot], left, chip_rects_[slot].top, chip_width, chip_height, TRUE);
+        right = left - Scale(4);
+    }
+    ReleaseDC(parent, dc);
+
+    const int kpi_top = bar_height;
+    const int kpi_height = Scale(50);
+    const int kpi_gap = Scale(8);
+    const int card_width = (width - margin * 2 - kpi_gap * 2) / 3;
+    for (int index = 0; index < 3; ++index) {
+        const int left = margin + index * (card_width + kpi_gap);
+        kpi_rects_[static_cast<std::size_t>(index)] =
+            RECT{left, kpi_top, index == 2 ? width - margin : left + card_width, kpi_top + kpi_height};
     }
 
-    const int footer_button_height = Scale(28);
-    const int footer_button_width = Scale(82);
-    const int footer_button_gap = Scale(8);
-    const int footer_y = client_bottom - margin - footer_button_height;
-    const int close_x = client_right - margin - footer_button_width;
-    const int refresh_x = close_x - footer_button_gap - footer_button_width;
-    const int content_bottom = footer_y - Scale(9);
-    int content_y = second_row_y + control_height + Scale(8);
-    if (tab_index_ == 0) {
-        const int summary_height = Scale(36);
-        summary_rect_ = RECT{margin, content_y, client_right - margin, content_y + summary_height};
-        content_y = summary_rect_.bottom + Scale(6);
-        calendar_rect_ = RECT{};
-    } else {
-        summary_rect_ = RECT{};
-        calendar_rect_ = RECT{margin, content_y, client_right - margin, content_bottom};
-    }
+    const int footer_height = Scale(26);
+    panel_rect_ = RECT{margin, kpi_top + kpi_height + Scale(8), width - margin, height - footer_height};
+    footer_rect_ = RECT{margin, panel_rect_.bottom, width - margin, height};
+    list_header_rect_ = RECT{panel_rect_.left + 1, panel_rect_.top + 1, panel_rect_.right - 1,
+                             panel_rect_.top + 1 + Scale(24)};
+    calendar_rect_ = RECT{panel_rect_.left + 1, panel_rect_.top + 1, panel_rect_.right - 1,
+                          panel_rect_.bottom - 1};
 
-    MoveWindow(tab_, margin, margin, std::max(0, client_right - margin * 2), tab_height, TRUE);
-    MoveWindow(aggregation_label_, margin, toolbar_y, aggregation_label_width,
-               control_height, TRUE);
-    for (std::size_t index = 0; index < aggregation_buttons_.size(); ++index) {
-        MoveWindow(aggregation_buttons_[index],
-                   aggregation_x + static_cast<int>(index) * aggregation_segment_width,
-                   toolbar_y, aggregation_segment_width, control_height, TRUE);
-    }
-    MoveWindow(agent_label_, visible_agent_x, visible_agent_y, agent_label_width,
-               control_height, TRUE);
-    MoveWindow(agent_button_, visible_agent_x + agent_label_width + label_gap, visible_agent_y,
-               visible_agent_width, control_height, TRUE);
-    MoveWindow(scale_label_, scale_x, scale_y, scale_label_width, control_height, TRUE);
-    MoveWindow(scale_combo_, scale_x + scale_label_width + label_gap, scale_y, scale_width,
-               control_height, TRUE);
+    const int list_width = static_cast<int>(list_header_rect_.right - list_header_rect_.left);
+    const int list_height = std::max(0, static_cast<int>(panel_rect_.bottom - 1 - list_header_rect_.bottom));
+    MoveWindow(list_, list_header_rect_.left, list_header_rect_.bottom, list_width, list_height, TRUE);
+    // 把列表底部两角裁成圆角,与面板边框吻合(顶部延伸到可见区域之外)。
+    const auto region = CreateRoundRectRgn(0, -Scale(12), list_width + 1, list_height + 1,
+                                           Scale(12), Scale(12));
+    SetWindowRgn(list_, region, TRUE);
 
-    MoveWindow(previous_month_, previous_x, toolbar_y, previous_width, control_height, TRUE);
-    MoveWindow(month_title_, month_title_x, toolbar_y, month_title_width, control_height, TRUE);
-    MoveWindow(next_month_, next_x, toolbar_y, previous_width, control_height, TRUE);
-
-    MoveWindow(list_, margin, content_y, std::max(0, client_right - margin * 2),
-               std::max(0, content_bottom - content_y), TRUE);
-    MoveWindow(status_, margin, footer_y, std::max(0, refresh_x - margin - Scale(10)),
-               footer_button_height, TRUE);
-    MoveWindow(refresh_button_, refresh_x, footer_y, footer_button_width, footer_button_height, TRUE);
-    MoveWindow(close_button_, close_x, footer_y, footer_button_width, footer_button_height, TRUE);
+    const int home_width = Scale(68);
+    const int home_height = Scale(20);
+    MoveWindow(home_button_, footer_rect_.right - home_width,
+               footer_rect_.top + (footer_height - home_height) / 2, home_width, home_height, TRUE);
 
     LayoutListColumns();
-    InvalidateRect(parent, &summary_rect_, TRUE);
-    InvalidateRect(parent, &calendar_rect_, TRUE);
+    InvalidateRect(parent, nullptr, FALSE);
 }
 
 void HistoryWindow::LayoutListColumns() {
@@ -618,104 +973,101 @@ void HistoryWindow::LayoutListColumns() {
     }
     RECT list_client{};
     GetClientRect(list_, &list_client);
-    const int available_width = std::max(0, static_cast<int>(list_client.right - list_client.left) - 1);
-    const auto layout = CalculateHistoryColumnLayout(available_width, dpi_);
-    for (int index = 0; index < HistoryColumnCount; ++index) {
-        ListView_SetColumnWidth(list_, index, layout.widths[static_cast<std::size_t>(index)]);
+    const int available = std::max(0, static_cast<int>(list_client.right - list_client.left));
+    columns_ = CalculateHistoryColumnLayout(available, dpi_);
+    ListView_SetColumnWidth(list_, 0, available);
+
+    // 趋势比例切换按钮对齐趋势列。
+    if (scale_button_ != nullptr) {
+        const int chart_left = static_cast<int>(list_header_rect_.left) +
+                               columns_.widths[HistoryPeriodColumn] +
+                               columns_.widths[HistoryAgentColumn];
+        const int height = static_cast<int>(list_header_rect_.bottom - list_header_rect_.top);
+        MoveWindow(scale_button_, chart_left, list_header_rect_.top, Scale(130), height, TRUE);
     }
+    InvalidateRect(window_.load(), &list_header_rect_, FALSE);
 }
 
-void HistoryWindow::ApplyFont(HWND control) const {
-    if (control != nullptr && font_ != nullptr) {
-        SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font_), TRUE);
+void HistoryWindow::UpdateVisibility() {
+    const int list_show = tab_index_ == 0 ? SW_SHOW : SW_HIDE;
+    const int calendar_show = tab_index_ == 1 ? SW_SHOW : SW_HIDE;
+    for (const auto button : aggregation_buttons_) {
+        ShowWindow(button, list_show);
+    }
+    ShowWindow(scale_button_, list_show);
+    ShowWindow(list_, list_show);
+    ShowWindow(previous_month_, calendar_show);
+    ShowWindow(next_month_, calendar_show);
+    const auto now = GetLocalDateTime(UtcNowMs());
+    const bool off_month = calendar_year_ != now.year || calendar_month_ != now.month;
+    ShowWindow(home_button_, tab_index_ == 1 && off_month ? SW_SHOW : SW_HIDE);
+}
+
+void HistoryWindow::RebuildDailyMap() {
+    daily_map_.clear();
+    if (!snapshot_) {
+        return;
+    }
+    for (const auto& day : snapshot_->daily) {
+        daily_map_[day.local_day] = day.by_source;
     }
 }
 
 void HistoryWindow::RefreshView() {
     snapshot_ = snapshot_provider_();
+    today_key_ = LocalDayFromUtcMs(UtcNowMs());
+    RebuildDailyMap();
     RefreshList();
-    RefreshCalendarTitle();
-    if (snapshot_) {
-        std::wstring status = snapshot_->refreshing ? L"正在刷新..." : L"更新于 " + FormatLocalTime(snapshot_->last_refresh_utc_ms);
-        status += L"  ·  下次 " + NextAutoRefreshText(UtcNowMs());
-        SetWindowTextW(status_, status.c_str());
-    } else {
-        SetWindowTextW(status_, L"尚无统计数据");
+    UpdateVisibility();
+    UpdateRefreshAnimation();
+    if (const auto window = window_.load(); window != nullptr) {
+        InvalidateRect(window, nullptr, FALSE);
     }
-    InvalidateRect(window_.load(), &summary_rect_, TRUE);
-    InvalidateRect(window_.load(), &calendar_rect_, TRUE);
+}
+
+void HistoryWindow::UpdateRefreshAnimation() {
+    const auto window = window_.load();
+    if (window == nullptr) {
+        return;
+    }
+    if (snapshot_ && snapshot_->refreshing) {
+        SetTimer(window, kRefreshTimer, 33, nullptr);
+    } else {
+        KillTimer(window, kRefreshTimer);
+        refresh_angle_ = 0.0f;
+    }
+    InvalidateRect(refresh_button_, nullptr, FALSE);
 }
 
 void HistoryWindow::RefreshList() {
     if (list_ == nullptr) {
         return;
     }
+    HideTip();
+    hot_row_ = -1;
     ListView_DeleteAllItems(list_);
     rows_.clear();
-    if (!snapshot_) {
-        return;
-    }
-    rows_ = AggregateUsage(snapshot_->daily, static_cast<AggregationMode>(aggregation_index_));
-    for (std::size_t index = 0; index < rows_.size(); ++index) {
-        const auto& row = rows_[index];
-        LVITEMW item{};
-        item.mask = LVIF_TEXT | LVIF_PARAM;
-        item.iItem = static_cast<int>(index);
-        item.pszText = const_cast<wchar_t*>(row.label.c_str());
-        item.lParam = static_cast<LPARAM>(index);
-        const int inserted = ListView_InsertItem(list_, &item);
-        auto total = FormatTokenExact(SelectedAgentTotal(row.by_source, agent_mask_));
-        ListView_SetItemText(list_, inserted, HistoryAgentColumn, total.data());
+    row_values_.clear();
+    row_maximum_ = 0;
+    row_p95_ = 0;
+    if (snapshot_) {
+        rows_ = AggregateUsage(snapshot_->daily, static_cast<AggregationMode>(aggregation_index_));
+        for (std::size_t index = 0; index < rows_.size(); ++index) {
+            const auto& row = rows_[index];
+            LVITEMW item{};
+            item.mask = LVIF_TEXT | LVIF_PARAM;
+            item.iItem = static_cast<int>(index);
+            item.pszText = const_cast<wchar_t*>(row.label.c_str());
+            item.lParam = static_cast<LPARAM>(index);
+            ListView_InsertItem(list_, &item);
+            const auto total = SelectedAgentTotal(row.by_source, agent_mask_);
+            row_values_.push_back(total);
+            row_maximum_ = std::max(row_maximum_, total);
+        }
+        row_p95_ = Percentile95(row_values_);
     }
     LayoutListColumns();
     InvalidateRect(list_, nullptr, TRUE);
-}
-
-void HistoryWindow::RefreshCalendarTitle() {
-    std::uint64_t total = 0;
-    if (snapshot_) {
-        wchar_t prefix[10]{};
-        swprintf_s(prefix, L"%04d-%02d", calendar_year_, calendar_month_);
-        for (const auto& day : snapshot_->daily) {
-            if (day.local_day.starts_with(WideToUtf8(prefix))) {
-                total = SaturatingAdd(total, SelectedAgentTotal(day.by_source, agent_mask_));
-            }
-        }
-    }
-    const auto title = std::to_wstring(calendar_year_) + L"年" + std::to_wstring(calendar_month_) +
-                       L"月  ·  " + FormatTokenCompact(total) + L" Token";
-    SetWindowTextW(month_title_, title.c_str());
-}
-
-void HistoryWindow::ShowAgentMenu() {
-    if (agent_button_ == nullptr) {
-        return;
-    }
-    const auto menu = CreatePopupMenu();
-    if (menu == nullptr) {
-        return;
-    }
-
-    static constexpr std::array<const wchar_t*, kSourceCount> names{
-        L"Codex", L"Claude Code", L"OpenCode",
-    };
-    for (std::size_t index = 0; index < names.size(); ++index) {
-        const UINT checked = (agent_mask_ & (1 << index)) != 0 ? MF_CHECKED : MF_UNCHECKED;
-        AppendMenuW(menu, MF_STRING | checked, IdAgentCodex + static_cast<UINT>(index),
-                    names[index]);
-    }
-
-    RECT button_rect{};
-    GetWindowRect(agent_button_, &button_rect);
-    SetForegroundWindow(window_.load());
-    const int command = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON |
-                                                 TPM_RETURNCMD,
-                                       button_rect.left, button_rect.bottom, 0, window_.load(), nullptr);
-    DestroyMenu(menu);
-    if (command >= IdAgentCodex && command <= IdAgentOpenCode) {
-        ToggleAgent(static_cast<std::size_t>(command - IdAgentCodex));
-    }
-    PostMessageW(window_.load(), WM_NULL, 0, 0);
 }
 
 void HistoryWindow::ToggleAgent(std::size_t source_index) {
@@ -724,48 +1076,37 @@ void HistoryWindow::ToggleAgent(std::size_t source_index) {
     }
     const int next_mask = agent_mask_ ^ (1 << source_index);
     if ((next_mask & kAllAgentMask) == 0) {
+        ShakeChip(source_index); // 至少保留一个 Agent。
         return;
     }
     agent_mask_ = NormalizeAgentMask(next_mask);
     SavePreference("history_agent_mask", agent_mask_);
-    UpdateAgentControls();
+    for (const auto chip : chip_buttons_) {
+        InvalidateRect(chip, nullptr, FALSE);
+    }
     RefreshList();
-    RefreshCalendarTitle();
-    InvalidateRect(window_.load(), &summary_rect_, TRUE);
-    InvalidateRect(window_.load(), &calendar_rect_, TRUE);
+    InvalidateRect(window_.load(), nullptr, FALSE);
 }
 
-void HistoryWindow::UpdateAgentControls() {
-    const auto selection = AgentSelectionSummary(agent_mask_);
-    if (agent_button_ != nullptr) {
-        SetWindowTextW(agent_button_, selection.c_str());
-        SetWindowLongPtrW(agent_button_, GWLP_USERDATA, static_cast<LONG_PTR>(agent_mask_));
-        InvalidateRect(agent_button_, nullptr, TRUE);
-    }
+void HistoryWindow::ShakeChip(std::size_t source_index) {
+    chip_shake_[source_index] = 12;
+    SetTimer(window_.load(), kShakeTimer, 16, nullptr);
 }
 
 void HistoryWindow::SetView(int tab_index) {
     tab_index_ = std::clamp(tab_index, 0, 1);
-    if (tab_ != nullptr) {
-        TabCtrl_SetCurSel(tab_, tab_index_);
-    }
-    const int list_show = tab_index_ == 0 ? SW_SHOW : SW_HIDE;
-    const int calendar_show = tab_index_ == 1 ? SW_SHOW : SW_HIDE;
-    ShowWindow(aggregation_label_, list_show);
-    for (const auto button : aggregation_buttons_) {
-        ShowWindow(button, list_show);
-    }
-    ShowWindow(agent_label_, SW_SHOW);
-    ShowWindow(agent_button_, SW_SHOW);
-    ShowWindow(scale_label_, SW_SHOW);
-    ShowWindow(scale_combo_, SW_SHOW);
-    ShowWindow(list_, list_show);
-    ShowWindow(previous_month_, calendar_show);
-    ShowWindow(month_title_, calendar_show);
-    ShowWindow(next_month_, calendar_show);
     SavePreference("history_tab", tab_index_);
+    selected_day_.clear();
+    hot_day_.clear();
+    HideTip();
+    UpdateVisibility();
+    for (const auto button : view_buttons_) {
+        InvalidateRect(button, nullptr, FALSE);
+    }
     LayoutControls();
-    InvalidateRect(window_.load(), nullptr, TRUE);
+    if (const auto window = window_.load(); window != nullptr) {
+        InvalidateRect(window, nullptr, FALSE);
+    }
 }
 
 void HistoryWindow::ChangeMonth(int delta) {
@@ -778,392 +1119,714 @@ void HistoryWindow::ChangeMonth(int delta) {
         ++calendar_year_;
     }
     calendar_year_ = std::clamp(calendar_year_, 1970, 9999);
-    SavePreference("calendar_year", calendar_year_);
-    SavePreference("calendar_month", calendar_month_);
-    RefreshCalendarTitle();
-    InvalidateRect(window_.load(), &calendar_rect_, TRUE);
+    selected_day_.clear();
+    hot_day_.clear();
+    HideTip();
+    UpdateVisibility();
+    InvalidateRect(window_.load(), nullptr, FALSE);
 }
 
-void HistoryWindow::DrawSummary(HDC dc) {
-    if (summary_rect_.right <= summary_rect_.left ||
-        summary_rect_.bottom <= summary_rect_.top) {
-        return;
+void HistoryWindow::GoToCurrentMonth() {
+    const auto now = GetLocalDateTime(UtcNowMs());
+    calendar_year_ = now.year;
+    calendar_month_ = now.month;
+    selected_day_.clear();
+    hot_day_.clear();
+    HideTip();
+    UpdateVisibility();
+    InvalidateRect(window_.load(), nullptr, FALSE);
+}
+
+// ---------- 绘制 ----------
+
+void HistoryWindow::Paint(HDC dc, const RECT& client) {
+    FillSolid(dc, client, palette_.background);
+    DrawToolbarTracks(dc);
+    DrawKpiCards(dc);
+
+    // 面板:圆角底 → 以圆角区域裁剪内容 → 描边。
+    FillRound(dc, panel_rect_, 7, palette_.background);
+    const auto clip = CreateRoundRectRgn(panel_rect_.left, panel_rect_.top, panel_rect_.right + 1,
+                                         panel_rect_.bottom + 1, Scale(14), Scale(14));
+    SelectClipRgn(dc, clip);
+    if (tab_index_ == 0) {
+        DrawListHeader(dc);
+    } else {
+        DrawCalendar(dc);
     }
+    SelectClipRgn(dc, nullptr);
+    DeleteObject(clip);
+    StrokeRound(dc, panel_rect_, 7, palette_.border);
 
-    FillSolid(dc, summary_rect_, kPanelColor);
-    DrawBorder(dc, summary_rect_, kGridColor);
-    SetBkMode(dc, TRANSPARENT);
+    DrawFooter(dc);
+}
 
-    const auto today = snapshot_ == nullptr
-                           ? 0
-                           : SelectedAgentTotal(snapshot_->today_by_source, agent_mask_);
-    const auto history = snapshot_ == nullptr
-                             ? 0
-                             : SelectedAgentTotal(snapshot_->history_by_source, agent_mask_);
-    const int padding = Scale(8);
-    const int kpi_width = Scale(92);
-    const int label_height = Scale(13);
-    const COLORREF secondary_text = RGB(96, 108, 117);
+void HistoryWindow::DrawToolbarTracks(HDC dc) {
+    FillRound(dc, view_track_, 7, palette_.segment_track);
+    if (tab_index_ == 0) {
+        FillRound(dc, aggregation_track_, 7, palette_.segment_track);
+    } else {
+        DrawLabel(dc, font_semibold_, palette_.text, month_title_rect_,
+                  DT_CENTER | DT_VCENTER,
+                  std::to_wstring(calendar_year_) + L"年" + std::to_wstring(calendar_month_) + L"月");
+    }
+}
 
-    const auto draw_kpi = [&](int left, const wchar_t* label, std::uint64_t value) {
-        RECT label_rect{left + padding, summary_rect_.top + Scale(3),
-                        left + kpi_width - padding, summary_rect_.top + Scale(3) + label_height};
-        const auto old_font = SelectObject(dc, calendar_font_);
-        SetTextColor(dc, secondary_text);
-        DrawTextW(dc, label, -1, &label_rect, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
-
-        RECT value_rect{left + padding, summary_rect_.top + Scale(15),
-                        left + kpi_width - padding, summary_rect_.bottom - Scale(2)};
-        SelectObject(dc, value_font_);
-        SetTextColor(dc, RGB(25, 33, 39));
-        const auto value_text = FormatTokenCompact(value);
-        DrawTextW(dc, value_text.c_str(), -1, &value_rect,
-                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-        SelectObject(dc, old_font);
+void HistoryWindow::DrawKpiCards(HDC dc) {
+    const auto selected = [this](const std::array<std::uint64_t, kSourceCount>& values) {
+        return SelectedAgentTotal(values, agent_mask_);
     };
-
-    draw_kpi(summary_rect_.left, L"今日合计", today);
-    draw_kpi(summary_rect_.left + kpi_width, L"历史累计", history);
-
-    const auto separator_pen = CreatePen(PS_SOLID, 1, kGridColor);
-    const auto old_pen = SelectObject(dc, separator_pen);
-    for (const int x : {summary_rect_.left + kpi_width,
-                        summary_rect_.left + kpi_width * 2}) {
-        MoveToEx(dc, x, summary_rect_.top + Scale(5), nullptr);
-        LineTo(dc, x, summary_rect_.bottom - Scale(5));
+    std::uint64_t today = 0;
+    std::uint64_t cumulative = 0;
+    if (snapshot_) {
+        today = selected(snapshot_->today_by_source);
+        cumulative = selected(snapshot_->history_by_source);
     }
-    SelectObject(dc, old_pen);
-    DeleteObject(separator_pen);
+    std::uint64_t yesterday = 0;
+    if (const auto found = daily_map_.find(PreviousDayKey(today_key_)); found != daily_map_.end()) {
+        yesterday = selected(found->second);
+    }
+    std::uint64_t month_total = 0;
+    const auto prefix = DayKey(calendar_year_, calendar_month_, 1).substr(0, 7);
+    for (auto it = daily_map_.lower_bound(prefix); it != daily_map_.end() && it->first.starts_with(prefix);
+         ++it) {
+        month_total = SaturatingAdd(month_total, selected(it->second));
+    }
+    std::size_t active_days = 0;
+    for (const auto& [key, values] : daily_map_) {
+        (void)key;
+        if (selected(values) > 0) {
+            ++active_days;
+        }
+    }
 
-    const int legend_left = summary_rect_.left + kpi_width * 2 + padding;
-    RECT legend_label{legend_left, summary_rect_.top + Scale(3),
-                      summary_rect_.right - padding, summary_rect_.top + Scale(3) + label_height};
-    const auto old_font = SelectObject(dc, calendar_font_);
-    SetTextColor(dc, secondary_text);
-    DrawTextW(dc, L"当前范围", -1, &legend_label,
-              DT_RIGHT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+    std::wstring delta;
+    COLORREF delta_color = palette_.muted;
+    if (yesterday > 0) {
+        const auto percent = static_cast<long long>(std::llround(
+            (static_cast<double>(today) - static_cast<double>(yesterday)) /
+            static_cast<double>(yesterday) * 100.0));
+        delta = std::wstring(percent >= 0 ? L"▲" : L"▼") + std::to_wstring(std::llabs(percent)) +
+                L"% 较昨日";
+        delta_color = percent >= 0 ? palette_.rise : palette_.fall;
+    }
+    const auto now = GetLocalDateTime(UtcNowMs());
+    const bool current_month = calendar_year_ == now.year && calendar_month_ == now.month;
+    const std::wstring month_label =
+        current_month ? L"本月" : std::to_wstring(calendar_month_) + L"月";
 
-    int legend_x = legend_left;
-    const int legend_y = summary_rect_.top + Scale(22);
-    SetTextColor(dc, RGB(68, 80, 88));
+    DrawKpiCard(dc, kpi_rects_[0], L"今日", FormatTokenCompact(today), delta, delta_color);
+    DrawKpiCard(dc, kpi_rects_[1], month_label.c_str(), FormatTokenCompact(month_total), L"",
+                palette_.muted);
+    DrawKpiCard(dc, kpi_rects_[2], L"历史累计", FormatTokenCompact(cumulative),
+                std::to_wstring(active_days) + L" 天", palette_.muted);
+}
+
+void HistoryWindow::DrawKpiCard(HDC dc, const RECT& rect, const wchar_t* label,
+                                const std::wstring& value, const std::wstring& delta,
+                                COLORREF delta_color) {
+    FillRound(dc, rect, 7, palette_.surface);
+    StrokeRound(dc, rect, 7, palette_.border);
+    const int left = rect.left + Scale(9);
+    DrawLabel(dc, font_small_, palette_.muted,
+              RECT{left, rect.top + Scale(5), rect.right - Scale(6), rect.top + Scale(19)},
+              DT_LEFT | DT_TOP, label);
+    const RECT value_rect{left, rect.top + Scale(16), rect.right - Scale(6), rect.bottom - Scale(4)};
+    DrawLabel(dc, font_kpi_, palette_.text, value_rect, DT_LEFT | DT_VCENTER, value);
+    if (!delta.empty()) {
+        const int value_width = TextWidth(dc, font_kpi_, value);
+        const RECT delta_rect{left + value_width + Scale(6), value_rect.top,
+                              rect.right - Scale(4), value_rect.bottom - Scale(3)};
+        if (delta_rect.right > delta_rect.left) {
+            DrawLabel(dc, font_small_, delta_color, delta_rect,
+                      DT_LEFT | DT_BOTTOM | DT_END_ELLIPSIS, delta);
+        }
+    }
+}
+
+void HistoryWindow::DrawListHeader(HDC dc) {
+    FillSolid(dc, list_header_rect_, palette_.surface);
+    const RECT line{list_header_rect_.left, list_header_rect_.bottom - 1, list_header_rect_.right,
+                    list_header_rect_.bottom};
+    FillSolid(dc, line, palette_.border);
+    const int left = static_cast<int>(list_header_rect_.left);
+    const int period_width = columns_.widths[HistoryPeriodColumn];
+    const int total_width = columns_.widths[HistoryAgentColumn];
+    const int top = static_cast<int>(list_header_rect_.top);
+    const int bottom = static_cast<int>(list_header_rect_.bottom);
+    DrawLabel(dc, font_small_, palette_.muted,
+              RECT{left + Scale(10), top, left + period_width, bottom}, DT_LEFT | DT_VCENTER,
+              L"周期");
+    DrawLabel(dc, font_small_, palette_.muted,
+              RECT{left + period_width, top, left + period_width + total_width - Scale(10), bottom},
+              DT_RIGHT | DT_VCENTER, L"Token");
+}
+
+std::wstring HistoryWindow::DetailText(const std::wstring& title,
+                                       const std::array<std::uint64_t, kSourceCount>& values) const {
+    const auto total = SelectedAgentTotal(values, agent_mask_);
+    std::wstring text = title;
     for (std::size_t index = 0; index < kSourceCount; ++index) {
         if ((agent_mask_ & (1 << index)) == 0) {
             continue;
         }
-        RECT swatch{legend_x, legend_y, legend_x + Scale(5), legend_y + Scale(5)};
-        FillSolid(dc, swatch, kSourceColors[index]);
-        legend_x = swatch.right + Scale(3);
-
-        SIZE extent{};
-        GetTextExtentPoint32W(dc, kSourceDisplayNames[index],
-                              static_cast<int>(wcslen(kSourceDisplayNames[index])), &extent);
-        RECT name_rect{legend_x, summary_rect_.top + Scale(16),
-                       std::min(summary_rect_.right - padding, legend_x + extent.cx + Scale(2)),
-                       summary_rect_.bottom - Scale(2)};
-        DrawTextW(dc, kSourceDisplayNames[index], -1, &name_rect,
-                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-        legend_x += extent.cx + Scale(9);
-        if (legend_x >= summary_rect_.right - padding) {
-            break;
+        text += L"\r\n";
+        text += kSourceFullNames[index];
+        text += L"   ";
+        text += values[index] == 0 ? std::wstring(L"—") : FormatTokenExact(values[index]);
+        if (total > 0 && values[index] > 0) {
+            text += L"  (" + std::to_wstring(std::llround(static_cast<double>(values[index]) /
+                                                          static_cast<double>(total) * 100.0)) +
+                    L"%)";
         }
     }
-    SelectObject(dc, old_font);
+    text += L"\r\n合计   " + FormatTokenExact(total);
+    return text;
 }
 
-void HistoryWindow::DrawOwnerControl(const DRAWITEMSTRUCT* draw_item) {
-    if (draw_item == nullptr) {
-        return;
-    }
-    if (draw_item->CtlID == IdAgent) {
-        DrawAgentButton(draw_item);
-        return;
-    }
-    if (draw_item->CtlID >= IdAggregationDay &&
-        draw_item->CtlID <= IdAggregationYear) {
-        DrawAggregationButton(draw_item,
-                              static_cast<int>(draw_item->CtlID) - IdAggregationDay);
-    }
+HistoryWindow::CalendarGeometry HistoryWindow::MakeCalendarGeometry() const {
+    CalendarGeometry geometry;
+    geometry.first_column = MondayBasedWeekday(calendar_year_, calendar_month_, 1);
+    geometry.day_count = DaysInMonth(calendar_year_, calendar_month_);
+    geometry.rows = (geometry.first_column + geometry.day_count + 6) / 7;
+    geometry.header_height = Scale(22);
+    geometry.grid = RECT{calendar_rect_.left, calendar_rect_.top + geometry.header_height,
+                         calendar_rect_.right, calendar_rect_.bottom};
+    geometry.cell_width = std::max(1, static_cast<int>(geometry.grid.right - geometry.grid.left) / 7);
+    geometry.cell_height =
+        std::max(1, static_cast<int>(geometry.grid.bottom - geometry.grid.top) / geometry.rows);
+    return geometry;
 }
 
-void HistoryWindow::DrawAgentButton(const DRAWITEMSTRUCT* draw_item) {
-    RECT rect = draw_item->rcItem;
-    const bool pressed = (draw_item->itemState & ODS_SELECTED) != 0;
-    FillSolid(draw_item->hDC, rect, pressed ? RGB(238, 244, 246) : RGB(255, 255, 255));
-    DrawBorder(draw_item->hDC, rect,
-               (draw_item->itemState & ODS_FOCUS) != 0 ? kAccentColor : RGB(184, 193, 198));
-    SetBkMode(draw_item->hDC, TRANSPARENT);
+RECT HistoryWindow::CalendarCellRect(const CalendarGeometry& geometry, int position) const {
+    const int row = position / 7;
+    const int column = position % 7;
+    RECT cell{geometry.grid.left + column * geometry.cell_width,
+              geometry.grid.top + row * geometry.cell_height, 0, 0};
+    cell.right = column == 6 ? geometry.grid.right : cell.left + geometry.cell_width;
+    cell.bottom = row == geometry.rows - 1 ? geometry.grid.bottom : cell.top + geometry.cell_height;
+    return cell;
+}
 
-    int x = rect.left + Scale(9);
-    const int swatch_top = rect.top + (rect.bottom - rect.top - Scale(8)) / 2;
-    for (std::size_t index = 0; index < kSourceCount; ++index) {
-        if ((agent_mask_ & (1 << index)) == 0) {
-            continue;
+std::string HistoryWindow::CalendarHitTest(POINT point) const {
+    if (tab_index_ != 1) {
+        return {};
+    }
+    const auto geometry = MakeCalendarGeometry();
+    if (!PtInRect(&geometry.grid, point)) {
+        return {};
+    }
+    for (int position = 0; position < geometry.rows * 7; ++position) {
+        const RECT cell = CalendarCellRect(geometry, position);
+        if (PtInRect(&cell, point)) {
+            const int day = position - geometry.first_column + 1;
+            if (day < 1 || day > geometry.day_count) {
+                return {};
+            }
+            return DayKey(calendar_year_, calendar_month_, day);
         }
-        RECT swatch{x, swatch_top, x + Scale(5), swatch_top + Scale(8)};
-        FillSolid(draw_item->hDC, swatch, kSourceColors[index]);
-        x = swatch.right + Scale(2);
     }
-
-    const int count = SelectedAgentCount(agent_mask_);
-    RECT count_rect{rect.right - Scale(43), rect.top + Scale(4),
-                    rect.right - Scale(23), rect.bottom - Scale(4)};
-    FillSolid(draw_item->hDC, count_rect, RGB(228, 241, 245));
-    SetTextColor(draw_item->hDC, kAccentDarkColor);
-    const auto count_text = std::to_wstring(count);
-    const auto old_font = SelectObject(draw_item->hDC, value_font_);
-    DrawTextW(draw_item->hDC, count_text.c_str(), -1, &count_rect,
-              DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-
-    RECT text_rect{x + Scale(4), rect.top + Scale(1), count_rect.left - Scale(5), rect.bottom - Scale(1)};
-    SetTextColor(draw_item->hDC, RGB(30, 39, 45));
-    SelectObject(draw_item->hDC, font_);
-    const auto text = WindowText(agent_button_);
-    DrawTextW(draw_item->hDC, text.c_str(), -1, &text_rect,
-              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-
-    const auto arrow_pen = CreatePen(PS_SOLID, Scale(1), RGB(65, 77, 84));
-    const auto previous_pen = SelectObject(draw_item->hDC, arrow_pen);
-    const int arrow_x = rect.right - Scale(13);
-    const int arrow_y = rect.top + (rect.bottom - rect.top) / 2 - Scale(1);
-    MoveToEx(draw_item->hDC, arrow_x - Scale(3), arrow_y, nullptr);
-    LineTo(draw_item->hDC, arrow_x, arrow_y + Scale(3));
-    LineTo(draw_item->hDC, arrow_x + Scale(3), arrow_y);
-    SelectObject(draw_item->hDC, previous_pen);
-    DeleteObject(arrow_pen);
-    SelectObject(draw_item->hDC, old_font);
-
-    if ((draw_item->itemState & ODS_FOCUS) != 0) {
-        RECT focus = rect;
-        InflateRect(&focus, -Scale(3), -Scale(3));
-        DrawFocusRect(draw_item->hDC, &focus);
-    }
+    return {};
 }
 
-void HistoryWindow::DrawAggregationButton(const DRAWITEMSTRUCT* draw_item, int index) {
-    RECT rect = draw_item->rcItem;
-    const bool active = index == aggregation_index_;
-    const bool pressed = (draw_item->itemState & ODS_SELECTED) != 0;
-    const COLORREF background = active
-                                    ? (pressed ? kAccentDarkColor : kAccentColor)
-                                    : (pressed ? RGB(241, 244, 245) : RGB(255, 255, 255));
-    FillSolid(draw_item->hDC, rect, background);
-    DrawBorder(draw_item->hDC, rect, RGB(184, 193, 198));
-    SetBkMode(draw_item->hDC, TRANSPARENT);
-    SetTextColor(draw_item->hDC, active ? RGB(255, 255, 255) : RGB(70, 80, 87));
-    const auto old_font = SelectObject(draw_item->hDC, font_);
-    const auto text = index >= 0 && index < static_cast<int>(kAggregationNames.size())
-                          ? kAggregationNames[static_cast<std::size_t>(index)]
-                          : L"";
-    DrawTextW(draw_item->hDC, text, -1, &rect,
-              DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    SelectObject(draw_item->hDC, old_font);
-    if ((draw_item->itemState & ODS_FOCUS) != 0) {
-        InflateRect(&rect, -Scale(3), -Scale(3));
-        DrawFocusRect(draw_item->hDC, &rect);
+double HistoryWindow::DisplayRatioFor(std::uint64_t value, std::uint64_t maximum,
+                                      std::uint64_t p95) const {
+    if (value == 0 || maximum == 0) {
+        return 0.0;
+    }
+    switch (scale_index_) {
+    case 0: {
+        // 自适应:以 95 分位封顶,个别极值不再把其余柱子压成一条线。
+        const auto cap = p95 > 0 ? p95 : maximum;
+        return std::min(1.0, static_cast<double>(value) / static_cast<double>(cap));
+    }
+    case 1:
+        return std::log1p(static_cast<double>(value)) / std::log1p(static_cast<double>(maximum));
+    default:
+        return static_cast<double>(value) / static_cast<double>(maximum);
     }
 }
 
 void HistoryWindow::DrawCalendar(HDC dc) {
-    if (calendar_rect_.right <= calendar_rect_.left || calendar_rect_.bottom <= calendar_rect_.top) {
-        return;
-    }
-    FillSolid(dc, calendar_rect_, RGB(255, 255, 255));
-    const auto old_font = SelectObject(dc, font_);
-    SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, RGB(60, 70, 77));
+    const auto geometry = MakeCalendarGeometry();
+    FillSolid(dc, calendar_rect_, palette_.border);
 
-    const int header_height = Scale(24);
-    const int cell_width = (calendar_rect_.right - calendar_rect_.left) / 7;
+    // 星期表头。
+    const RECT header{calendar_rect_.left, calendar_rect_.top, calendar_rect_.right,
+                      calendar_rect_.top + geometry.header_height};
+    FillSolid(dc, header, palette_.surface);
     static constexpr std::array<const wchar_t*, 7> weekdays{L"一", L"二", L"三", L"四", L"五", L"六", L"日"};
-    RECT header_background{calendar_rect_.left, calendar_rect_.top,
-                           calendar_rect_.right, calendar_rect_.top + header_height};
-    FillSolid(dc, header_background, kPanelColor);
     for (int column = 0; column < 7; ++column) {
-        RECT header{calendar_rect_.left + column * cell_width, calendar_rect_.top,
-                    column == 6 ? calendar_rect_.right
-                                : calendar_rect_.left + (column + 1) * cell_width,
-                    calendar_rect_.top + header_height};
-        DrawTextW(dc, weekdays[static_cast<std::size_t>(column)], -1, &header,
-                  DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        RECT cell{geometry.grid.left + column * geometry.cell_width, header.top, 0,
+                  header.bottom - 1};
+        cell.right = column == 6 ? geometry.grid.right : cell.left + geometry.cell_width;
+        const COLORREF color = column >= 5 ? Blend(palette_.muted, palette_.source[1], 0.45)
+                                           : palette_.muted;
+        DrawLabel(dc, font_small_, color, cell, DT_CENTER | DT_VCENTER, weekdays[static_cast<std::size_t>(column)]);
     }
-    RECT header_line{calendar_rect_.left, header_background.bottom - 1,
-                     calendar_rect_.right, header_background.bottom};
-    FillSolid(dc, header_line, kGridColor);
 
-    std::map<std::wstring, std::array<std::uint64_t, kSourceCount>> daily;
+    // 本月各日取值,用于归一化。
+    std::vector<std::uint64_t> values(static_cast<std::size_t>(geometry.day_count), 0);
     std::uint64_t maximum = 0;
-    const auto month_prefix = DayKey(calendar_year_, calendar_month_, 1).substr(0, 7);
-    if (snapshot_) {
-        for (const auto& value : snapshot_->daily) {
-            const auto key = Utf8ToWide(value.local_day);
-            daily[key] = value.by_source;
-            const auto selected_total = SelectedAgentTotal(value.by_source, agent_mask_);
-            if (key.size() >= 7 && key.substr(0, 7) == month_prefix) {
-                maximum = std::max(maximum, selected_total);
-            }
+    for (int day = 1; day <= geometry.day_count; ++day) {
+        const auto found = daily_map_.find(DayKey(calendar_year_, calendar_month_, day));
+        if (found != daily_map_.end()) {
+            const auto total = SelectedAgentTotal(found->second, agent_mask_);
+            values[static_cast<std::size_t>(day - 1)] = total;
+            maximum = std::max(maximum, total);
         }
     }
+    const auto p95 = Percentile95(values);
 
-    const int first_column = MondayBasedWeekday(calendar_year_, calendar_month_, 1);
-    const int day_count = DaysInMonth(calendar_year_, calendar_month_);
-    const int row_count = std::max(5, (first_column + day_count + 6) / 7);
-    const int calendar_height = static_cast<int>(
-        calendar_rect_.bottom - calendar_rect_.top - header_height);
-    const int cell_height = std::max(1, calendar_height / row_count);
-    const auto today = Utf8ToWide(LocalDayFromUtcMs(UtcNowMs()));
-    const auto grid_brush = CreateSolidBrush(kGridColor);
-    for (int position = 0; position < row_count * 7; ++position) {
-        const int row = position / 7;
-        const int column = position % 7;
-        RECT cell{calendar_rect_.left + column * cell_width,
-                  calendar_rect_.top + header_height + row * cell_height,
-                  column == 6 ? calendar_rect_.right
-                              : calendar_rect_.left + (column + 1) * cell_width,
-                  row == row_count - 1
-                      ? calendar_rect_.bottom
-                      : calendar_rect_.top + header_height + (row + 1) * cell_height};
-        const int day = position - first_column + 1;
-        if (day < 1 || day > day_count) {
-            FillSolid(dc, cell, RGB(248, 249, 250));
-            FrameRect(dc, &cell, grid_brush);
+    for (int position = 0; position < geometry.rows * 7; ++position) {
+        RECT cell = CalendarCellRect(geometry, position);
+        cell.right -= 1;
+        cell.bottom -= 1;
+        const int day = position - geometry.first_column + 1;
+        if (day < 1 || day > geometry.day_count) {
+            FillSolid(dc, cell, palette_.empty_cell);
             continue;
         }
-
         const auto key = DayKey(calendar_year_, calendar_month_, day);
+        const auto found = daily_map_.find(key);
+        const bool has_entry = found != daily_map_.end();
         const std::array<std::uint64_t, kSourceCount> empty_values{};
-        const auto& values = daily.contains(key) ? daily.at(key) : empty_values;
-        const auto selected_total = SelectedAgentTotal(values, agent_mask_);
-        const double ratio = DisplayRatio(selected_total, maximum, scale_index_ == 0);
-        const COLORREF background = selected_total == 0
-                                        ? RGB(248, 249, 250)
-                                        : Blend(RGB(246, 250, 251), kHeatColor,
-                                                0.08 + ratio * 0.24);
+        const auto& source_values = has_entry ? found->second : empty_values;
+        const auto total = values[static_cast<std::size_t>(day - 1)];
+        const double ratio = DisplayRatioFor(total, maximum, p95);
+        const int level = total == 0 ? 0 : ratio < 0.25 ? 1 : ratio < 0.5 ? 2 : ratio < 0.75 ? 3 : 4;
+        static constexpr std::array<double, 5> kHeat{0.0, 0.11, 0.26, 0.47, 0.72};
+        COLORREF background =
+            level == 0 ? palette_.background
+                       : Blend(palette_.background, palette_.accent, kHeat[static_cast<std::size_t>(level)]);
+        if (key == hot_day_) {
+            background = Blend(background, palette_.text, 0.07);
+        }
         FillSolid(dc, cell, background);
-        FrameRect(dc, &cell, grid_brush);
 
-        SelectObject(dc, calendar_font_);
-        SetTextColor(dc, RGB(74, 88, 97));
-        RECT day_rect{cell.left + Scale(4), cell.top + Scale(2), cell.right - Scale(4),
-                      std::min(cell.bottom, cell.top + Scale(14))};
-        const auto day_text = std::to_wstring(day);
-        DrawTextW(dc, day_text.c_str(), -1, &day_rect, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
-
-        if (selected_total > 0) {
-            SelectObject(dc, value_font_);
-            SetTextColor(dc, RGB(25, 52, 62));
-            auto token_text = FormatTokenCompact(selected_total);
-            RECT token_rect{cell.left + Scale(4), cell.top + Scale(12),
-                            cell.right - Scale(4), cell.bottom - Scale(6)};
-            DrawTextW(dc, token_text.c_str(), -1, &token_rect,
-                      DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-
-            RECT track{cell.left + Scale(4), cell.bottom - Scale(4),
-                       cell.right - Scale(4), cell.bottom - Scale(2)};
-            FillSolid(dc, track, Blend(background, RGB(255, 255, 255), 0.65));
-            long double contribution_total = 0;
+        const COLORREF number_color = level == 4   ? palette_.heat_text_high
+                                      : level == 3 ? palette_.heat_text_mid
+                                                   : palette_.muted;
+        const COLORREF value_color = level == 4   ? palette_.heat_text_high
+                                     : level == 3 ? palette_.heat_text_mid
+                                     : level == 0 ? palette_.muted
+                                                  : palette_.text;
+        DrawLabel(dc, font_tiny_, number_color,
+                  RECT{cell.left + Scale(5), cell.top + Scale(3), cell.right - Scale(4), cell.top + Scale(16)},
+                  DT_LEFT | DT_TOP, std::to_wstring(day));
+        const RECT value_rect{cell.left + Scale(4), cell.top + Scale(14), cell.right - Scale(5),
+                              cell.bottom - Scale(8)};
+        if (total > 0) {
+            DrawLabel(dc, font_semibold_, value_color, value_rect, DT_RIGHT | DT_BOTTOM | DT_END_ELLIPSIS,
+                      FormatTokenCompact(total));
+            // 底部 Agent 构成条。
+            const RECT track{cell.left + Scale(4), cell.bottom - Scale(6), cell.right - Scale(4),
+                             cell.bottom - Scale(3)};
+            FillSolid(dc, track, Blend(background, palette_.text, 0.12));
+            long double sum = 0;
             for (std::size_t index = 0; index < kSourceCount; ++index) {
                 if ((agent_mask_ & (1 << index)) != 0) {
-                    contribution_total += static_cast<long double>(values[index]);
+                    sum += static_cast<long double>(source_values[index]);
                 }
             }
             int segment_left = track.left;
             long double cumulative = 0;
-            for (std::size_t index = 0; index < kSourceCount && contribution_total > 0; ++index) {
-                if ((agent_mask_ & (1 << index)) == 0 || values[index] == 0) {
+            for (std::size_t index = 0; index < kSourceCount && sum > 0; ++index) {
+                if ((agent_mask_ & (1 << index)) == 0 || source_values[index] == 0) {
                     continue;
                 }
-                cumulative += static_cast<long double>(values[index]);
+                cumulative += static_cast<long double>(source_values[index]);
                 const int segment_right = track.left + static_cast<int>(
-                    static_cast<long double>(track.right - track.left) * cumulative /
-                    contribution_total);
+                    static_cast<long double>(track.right - track.left) * cumulative / sum);
                 RECT segment{segment_left, track.top, std::max(segment_left + 1, segment_right),
                              track.bottom};
                 segment.right = std::min(segment.right, track.right);
-                FillSolid(dc, segment, kSourceColors[index]);
+                FillSolid(dc, segment, palette_.source[index]);
                 segment_left = segment.right;
             }
+        } else if (has_entry) {
+            DrawLabel(dc, font_small_, palette_.muted, value_rect, DT_RIGHT | DT_BOTTOM, L"—");
         }
-        if (key == today) {
-            const auto pen = CreatePen(PS_SOLID, Scale(2), kAccentColor);
-            const auto old_pen = SelectObject(dc, pen);
-            const auto old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-            Rectangle(dc, cell.left + 1, cell.top + 1, cell.right - 1, cell.bottom - 1);
-            SelectObject(dc, old_brush);
-            SelectObject(dc, old_pen);
-            DeleteObject(pen);
+
+        if (key == today_key_) {
+            RECT ring = cell;
+            InflateRect(&ring, -1, -1);
+            DrawBorder(dc, ring, palette_.accent);
+            InflateRect(&ring, -1, -1);
+            DrawBorder(dc, ring, palette_.accent);
+        }
+        if (key == selected_day_) {
+            DrawBorder(dc, cell, palette_.text);
+            RECT inner = cell;
+            InflateRect(&inner, -1, -1);
+            DrawBorder(dc, inner, palette_.text);
         }
     }
-    DeleteObject(grid_brush);
-    SelectObject(dc, old_font);
 }
 
-LRESULT HistoryWindow::DrawListItem(NMLVCUSTOMDRAW* custom_draw) {
+void HistoryWindow::DrawFooter(HDC dc) {
+    const int left = static_cast<int>(footer_rect_.left);
+    const int right = static_cast<int>(footer_rect_.right);
+    const int top = static_cast<int>(footer_rect_.top);
+    const int bottom = static_cast<int>(footer_rect_.bottom);
+    const int usable_right = tab_index_ == 1 && IsWindowVisible(home_button_)
+                                 ? right - Scale(76)
+                                 : right;
+
+    if (snapshot_ && snapshot_->refreshing) {
+        DrawLabel(dc, font_small_, palette_.accent, RECT{left, top, usable_right, bottom},
+                  DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS, L"正在刷新…");
+        return;
+    }
+    if (!snapshot_) {
+        DrawLabel(dc, font_small_, palette_.muted, RECT{left, top, usable_right, bottom},
+                  DT_LEFT | DT_VCENTER, L"尚无统计数据");
+        return;
+    }
+
+    int year = 0;
+    int month = 0;
+    int day = 0;
+    if (tab_index_ == 1 && !selected_day_.empty() && ParseDayKey(selected_day_, year, month, day)) {
+        // 选中日历格:在底栏展示当日各 Agent 明细。
+        const auto found = daily_map_.find(selected_day_);
+        const std::array<std::uint64_t, kSourceCount> empty_values{};
+        const auto& values = found == daily_map_.end() ? empty_values : found->second;
+        int x = left;
+        const auto title = std::to_wstring(month) + L"/" + std::to_wstring(day) + L" " +
+                           kWeekdayNames[static_cast<std::size_t>(MondayBasedWeekday(year, month, day))];
+        DrawLabel(dc, font_semibold_, palette_.text, RECT{x, top, usable_right, bottom},
+                  DT_LEFT | DT_VCENTER, title);
+        x += TextWidth(dc, font_semibold_, title) + Scale(10);
+        for (std::size_t index = 0; index < kSourceCount; ++index) {
+            if ((agent_mask_ & (1 << index)) == 0) {
+                continue;
+            }
+            FillCircle(dc, static_cast<float>(x + Scale(3)), static_cast<float>((top + bottom) / 2),
+                       static_cast<float>(Scale(3)), palette_.source[index]);
+            x += Scale(10);
+            const auto text = FormatTokenCompact(values[index]);
+            DrawLabel(dc, font_small_, palette_.text, RECT{x, top, usable_right, bottom},
+                      DT_LEFT | DT_VCENTER, text);
+            x += TextWidth(dc, font_small_, text) + Scale(10);
+        }
+        if (x < usable_right) {
+            DrawLabel(dc, font_small_, palette_.muted, RECT{x, top, usable_right, bottom},
+                      DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS,
+                      L"合计 " + FormatTokenCompact(SelectedAgentTotal(values, agent_mask_)));
+        }
+        return;
+    }
+
+    DrawLabel(dc, font_small_, palette_.muted, RECT{left, top, usable_right, bottom},
+              DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS,
+              L"更新于 " + FormatLocalTime(snapshot_->last_refresh_utc_ms) + L"  ·  下次 " +
+                  NextAutoRefreshText(UtcNowMs()));
+}
+
+void HistoryWindow::DrawOwnerControl(const DRAWITEMSTRUCT* item) {
+    if (item == nullptr) {
+        return;
+    }
+    RECT rect = item->rcItem;
+    rect.right -= rect.left;
+    rect.bottom -= rect.top;
+    rect.left = 0;
+    rect.top = 0;
+    BufferedPaint buffer(item->hDC, rect);
+    const HDC dc = buffer.dc();
+    const int id = static_cast<int>(item->CtlID);
+    const bool pressed = (item->itemState & ODS_SELECTED) != 0;
+    const bool focused = (item->itemState & ODS_FOCUS) != 0 && (item->itemState & ODS_NOFOCUSRECT) == 0;
+    const float scale = static_cast<float>(dpi_) / 96.0f;
+    const auto text = WindowText(item->hwndItem);
+
+    const bool segment = id == IdViewList || id == IdViewCalendar ||
+                         (id >= IdAggregationDay && id <= IdAggregationYear);
+    COLORREF background = palette_.background;
+    if (segment) {
+        background = palette_.segment_track;
+    } else if (id == IdScale) {
+        background = palette_.surface;
+    }
+    FillSolid(dc, rect, background);
+
+    if (segment) {
+        const int index = (id == IdViewList || id == IdViewCalendar) ? id - IdViewList
+                                                                     : id - IdAggregationDay;
+        const bool active = (id == IdViewList || id == IdViewCalendar) ? index == tab_index_
+                                                                       : index == aggregation_index_;
+        if (active) {
+            RECT shadow = rect;
+            shadow.top += 1;
+            FillRound(dc, shadow, 5, Blend(palette_.segment_track, RGB(0, 0, 0), 0.22));
+            RECT pill = rect;
+            pill.bottom -= 1;
+            FillRound(dc, pill, 5, palette_.segment_active);
+        }
+        DrawLabel(dc, active ? font_semibold_ : font_, active ? palette_.text : palette_.muted, rect,
+                  DT_CENTER | DT_VCENTER, text);
+        if (focused) {
+            StrokeRound(dc, rect, 5, palette_.accent, 1.5f);
+        }
+        return;
+    }
+
+    if (id >= IdAgentCodex && id <= IdAgentAntigravity) {
+        const std::size_t source = static_cast<std::size_t>(id - IdAgentCodex);
+        const bool on = (agent_mask_ & (1 << source)) != 0;
+        const COLORREF color = palette_.source[source];
+        const int radius = static_cast<int>(rect.bottom / 2);
+        if (on) {
+            FillRound(dc, rect, radius, color);
+            RECT inner = rect;
+            InflateRect(&inner, -1, -1);
+            FillRound(dc, inner, std::max(0, radius - 1), Blend(palette_.background, color, 0.13));
+        } else {
+            StrokeRound(dc, rect, radius, pressed ? palette_.muted : palette_.border);
+        }
+        const float cy = rect.bottom / 2.0f;
+        const float cx = Scale(6) + Scale(3.5f);
+        if (on) {
+            FillCircle(dc, cx, cy, Scale(3.5f), color);
+        } else {
+            StrokeCircle(dc, cx, cy, Scale(3.5f), color, 1.5f * scale);
+        }
+        RECT label_rect = rect;
+        label_rect.left = static_cast<LONG>(cx + Scale(3.5f) + Scale(4));
+        DrawLabel(dc, font_, on ? palette_.text : palette_.muted, label_rect, DT_LEFT | DT_VCENTER,
+                  text);
+        if (focused) {
+            StrokeRound(dc, rect, radius, palette_.accent, 1.5f);
+        }
+        return;
+    }
+
+    if (id == IdPreviousMonth || id == IdNextMonth || id == IdRefresh) {
+        if (pressed || focused) {
+            FillRound(dc, rect, 6, pressed ? palette_.hover : palette_.background);
+        }
+        const bool refreshing = snapshot_ && snapshot_->refreshing;
+        if (id == IdRefresh) {
+            DrawRefreshIcon(dc, rect, refreshing ? palette_.accent : palette_.muted, scale,
+                            refresh_angle_);
+        } else {
+            DrawChevron(dc, rect, id == IdPreviousMonth, palette_.muted, scale);
+        }
+        if (focused) {
+            StrokeRound(dc, rect, 6, palette_.accent, 1.5f);
+        }
+        return;
+    }
+
+    if (id == IdScale) {
+        RECT label_rect = rect;
+        label_rect.left += Scale(2);
+        const std::wstring prefix = L"趋势 · ";
+        DrawLabel(dc, font_small_, palette_.muted, label_rect, DT_LEFT | DT_VCENTER, prefix);
+        label_rect.left += TextWidth(dc, font_small_, prefix);
+        const std::wstring name = std::wstring(kScaleNames[static_cast<std::size_t>(scale_index_)]);
+        DrawLabel(dc, font_small_, palette_.accent, label_rect, DT_LEFT | DT_VCENTER, name);
+        label_rect.left += TextWidth(dc, font_small_, name);
+        DrawLabel(dc, font_small_, palette_.muted, label_rect, DT_LEFT | DT_VCENTER, L" ▾");
+        if (focused) {
+            DrawBorder(dc, rect, palette_.accent);
+        }
+        return;
+    }
+
+    if (id == IdHome) {
+        DrawLabel(dc, font_small_, pressed ? palette_.text : palette_.accent, rect,
+                  DT_RIGHT | DT_VCENTER, text);
+        if (focused) {
+            DrawBorder(dc, rect, palette_.accent);
+        }
+    }
+}
+
+LRESULT HistoryWindow::DrawListRow(NMLVCUSTOMDRAW* custom_draw) {
     if (custom_draw->nmcd.dwDrawStage == CDDS_PREPAINT) {
         return CDRF_NOTIFYITEMDRAW;
     }
-    if (custom_draw->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
-        return CDRF_NOTIFYSUBITEMDRAW;
-    }
-    if (custom_draw->nmcd.dwDrawStage != (CDDS_ITEMPREPAINT | CDDS_SUBITEM) ||
-        custom_draw->iSubItem != HistoryChartColumn) {
+    if (custom_draw->nmcd.dwDrawStage != CDDS_ITEMPREPAINT) {
         return CDRF_DODEFAULT;
     }
-
     const auto row = static_cast<std::size_t>(custom_draw->nmcd.dwItemSpec);
     if (row >= rows_.size()) {
         return CDRF_DODEFAULT;
     }
+    const HDC dc = custom_draw->nmcd.hdc;
     RECT rect{};
-    ListView_GetSubItemRect(list_, static_cast<int>(row), HistoryChartColumn, LVIR_BOUNDS, &rect);
+    ListView_GetItemRect(list_, static_cast<int>(row), &rect, LVIR_BOUNDS);
+    const auto& usage = rows_[row];
     const bool selected = ListView_GetItemState(list_, static_cast<int>(row), LVIS_SELECTED) != 0;
-    const COLORREF background = GetSysColor(selected ? COLOR_HIGHLIGHT : COLOR_WINDOW);
-    const auto background_brush = CreateSolidBrush(background);
-    FillRect(custom_draw->nmcd.hdc, &rect, background_brush);
-    DeleteObject(background_brush);
-
-    std::uint64_t maximum = 0;
-    for (const auto& value : rows_) {
-        maximum = std::max(maximum, SelectedAgentTotal(value.by_source, agent_mask_));
+    const bool today = aggregation_index_ == 0 && usage.key == today_key_;
+    const bool hot = static_cast<int>(row) == hot_row_;
+    COLORREF background = palette_.background;
+    if (selected || today) {
+        background = palette_.accent_soft;
+    } else if (hot) {
+        background = palette_.hover;
     }
-    const auto selected_total = SelectedAgentTotal(rows_[row].by_source, agent_mask_);
-    const double ratio = DisplayRatio(selected_total, maximum, scale_index_ == 0);
-    RECT track = rect;
-    const int track_height = Scale(8);
-    track.left += Scale(7);
-    track.right -= Scale(7);
-    track.top += std::max<LONG>(0, (track.bottom - track.top - track_height) / 2);
-    track.bottom = std::min(rect.bottom, track.top + track_height);
-    FillSolid(custom_draw->nmcd.hdc, track,
-              selected ? Blend(background, RGB(255, 255, 255), 0.18) : kTrackColor);
+    FillSolid(dc, rect, background);
+    const RECT separator{rect.left, rect.bottom - 1, rect.right, rect.bottom};
+    FillSolid(dc, separator, Blend(background, palette_.border, 0.55));
 
-    RECT bar = track;
-    bar.right = bar.left + static_cast<int>((bar.right - bar.left) * ratio);
-    if (bar.right > bar.left && selected_total > 0) {
-        long double contribution_total = 0;
-        for (std::size_t index = 0; index < kSourceCount; ++index) {
-            if ((agent_mask_ & (1 << index)) != 0) {
-                contribution_total += static_cast<long double>(rows_[row].by_source[index]);
-            }
+    const int period_width = columns_.widths[HistoryPeriodColumn];
+    const int total_width = columns_.widths[HistoryAgentColumn];
+    const int left = static_cast<int>(rect.left);
+
+    // 周期列:周末(仅日粒度)弱化,今日加标记。
+    bool weekend = false;
+    int year = 0;
+    int month = 0;
+    int day = 0;
+    if (aggregation_index_ == 0 && ParseDayKey(usage.key, year, month, day)) {
+        weekend = MondayBasedWeekday(year, month, day) >= 5;
+    }
+    const RECT period_rect{left + Scale(10), rect.top, left + period_width, rect.bottom};
+    DrawLabel(dc, font_, weekend ? palette_.muted : palette_.text, period_rect,
+              DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS, usage.label);
+    if (today) {
+        const int label_width = TextWidth(dc, font_, usage.label);
+        const int pill_width = Scale(28);
+        const int pill_left = period_rect.left + label_width + Scale(6);
+        if (pill_left + pill_width <= left + period_width) {
+            const RECT pill{pill_left, rect.top + (rect.bottom - rect.top - Scale(14)) / 2,
+                            pill_left + pill_width,
+                            rect.top + (rect.bottom - rect.top - Scale(14)) / 2 + Scale(14)};
+            FillRound(dc, pill, Scale(7), palette_.accent);
+            DrawLabel(dc, font_tiny_, palette_.heat_text_high, pill, DT_CENTER | DT_VCENTER, L"今日");
         }
-        int segment_left = bar.left;
-        long double cumulative = 0;
-        for (std::size_t index = 0; index < kSourceCount && contribution_total > 0; ++index) {
-            const auto value = rows_[row].by_source[index];
-            if ((agent_mask_ & (1 << index)) == 0 || value == 0) {
-                continue;
+    }
+
+    // 合计列:紧凑写法,精确值在悬停提示里。
+    const auto total = row_values_[row];
+    const RECT total_rect{left + period_width, rect.top, left + period_width + total_width - Scale(10),
+                          rect.bottom};
+    DrawLabel(dc, total > 0 ? font_semibold_ : font_, total > 0 ? palette_.text : palette_.muted,
+              total_rect, DT_RIGHT | DT_VCENTER,
+              total > 0 ? FormatTokenCompact(total) : std::wstring(L"—"));
+
+    // 趋势列:堆叠柱,按 Agent 着色。
+    RECT track{left + period_width + total_width, 0, rect.right - Scale(12), 0};
+    const int bar_height = Scale(9);
+    track.top = rect.top + (rect.bottom - rect.top - bar_height) / 2;
+    track.bottom = track.top + bar_height;
+    if (track.right > track.left) {
+        FillRound(dc, track, 2, palette_.surface_strong);
+        const double ratio = DisplayRatioFor(total, row_maximum_, row_p95_);
+        RECT bar = track;
+        bar.right = bar.left + static_cast<int>(std::lround((track.right - track.left) * ratio));
+        if (total > 0 && bar.right > bar.left) {
+            long double sum = 0;
+            for (std::size_t index = 0; index < kSourceCount; ++index) {
+                if ((agent_mask_ & (1 << index)) != 0) {
+                    sum += static_cast<long double>(usage.by_source[index]);
+                }
             }
-            cumulative += static_cast<long double>(value);
-            const int segment_right = bar.left + static_cast<int>(
-                static_cast<long double>(bar.right - bar.left) * cumulative /
-                contribution_total);
-            RECT segment{segment_left, bar.top, std::max(segment_left + 1, segment_right),
-                         bar.bottom};
-            segment.right = std::min(segment.right, bar.right);
-            FillSolid(custom_draw->nmcd.hdc, segment, kSourceColors[index]);
-            segment_left = segment.right;
+            int segment_left = bar.left;
+            long double cumulative = 0;
+            for (std::size_t index = 0; index < kSourceCount && sum > 0; ++index) {
+                const auto value = usage.by_source[index];
+                if ((agent_mask_ & (1 << index)) == 0 || value == 0) {
+                    continue;
+                }
+                cumulative += static_cast<long double>(value);
+                const int segment_right = bar.left + static_cast<int>(
+                    static_cast<long double>(bar.right - bar.left) * cumulative / sum);
+                RECT segment{segment_left, bar.top, std::max(segment_left + 1, segment_right),
+                             bar.bottom};
+                segment.right = std::min(segment.right, bar.right);
+                FillSolid(dc, segment, palette_.source[index]);
+                segment_left = segment.right;
+            }
+            // 自适应封顶:超出 95 分位的柱子末端加斜向缺口。
+            if (scale_index_ == 0 && row_p95_ > 0 && total > row_p95_) {
+                Gdiplus::Graphics graphics(dc);
+                graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+                Gdiplus::Pen pen(ToColor(background), 2.0f * static_cast<float>(dpi_) / 96.0f);
+                graphics.DrawLine(&pen, static_cast<float>(bar.right - Scale(4)),
+                                  static_cast<float>(bar.bottom + Scale(2)),
+                                  static_cast<float>(bar.right - Scale(1)),
+                                  static_cast<float>(bar.top - Scale(2)));
+            }
         }
     }
     return CDRF_SKIPDEFAULT;
+}
+
+// ---------- 悬停与提示 ----------
+
+void HistoryWindow::UpdateHover(POINT client_point) {
+    const auto window = window_.load();
+    const auto key = CalendarHitTest(client_point);
+    if (key != hot_day_) {
+        hot_day_ = key;
+        InvalidateRect(window, &calendar_rect_, FALSE);
+    }
+    const auto found = key.empty() ? daily_map_.end() : daily_map_.find(key);
+    if (found == daily_map_.end()) {
+        HideTip();
+        return;
+    }
+    int year = 0;
+    int month = 0;
+    int day = 0;
+    ParseDayKey(key, year, month, day);
+    const auto title = std::to_wstring(year) + L"/" + (month < 10 ? L"0" : L"") + std::to_wstring(month) +
+                       L"/" + (day < 10 ? L"0" : L"") + std::to_wstring(day) + L" " +
+                       kWeekdayNames[static_cast<std::size_t>(MondayBasedWeekday(year, month, day))];
+    POINT screen = client_point;
+    ClientToScreen(window, &screen);
+    ShowTip(DetailText(title, found->second), screen);
+}
+
+void HistoryWindow::SetHotRow(int row, POINT screen_point) {
+    if (row != hot_row_) {
+        const int previous = hot_row_;
+        hot_row_ = row;
+        if (previous >= 0) {
+            ListView_RedrawItems(list_, previous, previous);
+        }
+        if (row >= 0) {
+            ListView_RedrawItems(list_, row, row);
+        }
+    }
+    if (row >= 0 && static_cast<std::size_t>(row) < rows_.size()) {
+        const auto& usage = rows_[static_cast<std::size_t>(row)];
+        ShowTip(DetailText(usage.label, usage.by_source), screen_point);
+    } else {
+        HideTip();
+    }
+}
+
+void HistoryWindow::ShowTip(const std::wstring& text, POINT screen_point) {
+    if (tip_ == nullptr) {
+        return;
+    }
+    TTTOOLINFOW tool{sizeof(tool)};
+    tool.hwnd = window_.load();
+    tool.uId = 1;
+    tool.lpszText = const_cast<wchar_t*>(text.c_str());
+    SendMessageW(tip_, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&tool));
+    SendMessageW(tip_, TTM_TRACKPOSITION, 0,
+                 MAKELPARAM(screen_point.x + Scale(14), screen_point.y + Scale(18)));
+    if (!tip_visible_) {
+        SendMessageW(tip_, TTM_TRACKACTIVATE, TRUE, reinterpret_cast<LPARAM>(&tool));
+        tip_visible_ = true;
+    }
+}
+
+void HistoryWindow::HideTip() {
+    if (tip_ == nullptr || !tip_visible_) {
+        return;
+    }
+    TTTOOLINFOW tool{sizeof(tool)};
+    tool.hwnd = window_.load();
+    tool.uId = 1;
+    SendMessageW(tip_, TTM_TRACKACTIVATE, FALSE, reinterpret_cast<LPARAM>(&tool));
+    tip_visible_ = false;
 }
 
 void HistoryWindow::SavePreference(std::string_view key, int value) const {
@@ -1176,6 +1839,10 @@ void HistoryWindow::SavePreference(std::string_view key, int value) const {
 
 int HistoryWindow::Scale(int value) const {
     return MulDiv(value, dpi_, 96);
+}
+
+float HistoryWindow::Scale(float value) const {
+    return value * static_cast<float>(dpi_) / 96.0f;
 }
 
 } // namespace token_usage

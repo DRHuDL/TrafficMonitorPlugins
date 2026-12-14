@@ -13,9 +13,13 @@ namespace {
 
 using GetPluginInstance = ITMPlugin* (*)();
 
-constexpr int kHistoryTabId = 100;
-constexpr int kAgentButtonId = 102;
+constexpr int kRefreshCommand = 107;
+constexpr int kViewListCommand = 120;
+constexpr int kViewCalendarCommand = 121;
 constexpr int kFirstAgentCommand = 200;
+constexpr UINT kGetAgentMaskMessage = WM_APP + 43;
+constexpr UINT kGetViewMessage = WM_APP + 44;
+constexpr UINT kSetThemeMessage = WM_APP + 46;
 
 struct WindowSearch {
     DWORD process_id{};
@@ -66,31 +70,27 @@ void ConfigureIsolatedDataDirectory(const std::filesystem::path& executable) {
 }
 
 void SetAgentSelection(HWND window, int desired_mask) {
-    const auto button = GetDlgItem(window, kAgentButtonId);
-    int current_mask = static_cast<int>(GetWindowLongPtrW(button, GWLP_USERDATA));
-    if (current_mask == 0) {
-        wchar_t text[256]{};
-        GetWindowTextW(button, text, static_cast<int>(std::size(text)));
-        const std::wstring current = text;
-        current_mask = (current.find(L"Codex") != std::wstring::npos ? 0b001 : 0) |
-                       (current.find(L"Claude Code") != std::wstring::npos ? 0b010 : 0) |
-                       (current.find(L"OpenCode") != std::wstring::npos ? 0b100 : 0);
-    }
+    int current_mask = static_cast<int>(SendMessageW(window, kGetAgentMaskMessage, 0, 0));
 
     // 先补齐目标项，再移除多余项，避免短暂产生空选择。
     for (std::size_t index = 0; index < 3; ++index) {
         if ((desired_mask & (1 << index)) != 0 && (current_mask & (1 << index)) == 0) {
             SendMessageW(window, WM_COMMAND,
-                         MAKEWPARAM(kFirstAgentCommand + static_cast<int>(index), 0), 0);
+                         MAKEWPARAM(kFirstAgentCommand + static_cast<int>(index), BN_CLICKED), 0);
         }
     }
-    current_mask = static_cast<int>(GetWindowLongPtrW(button, GWLP_USERDATA));
+    current_mask = static_cast<int>(SendMessageW(window, kGetAgentMaskMessage, 0, 0));
     for (std::size_t index = 0; index < 3; ++index) {
         if ((desired_mask & (1 << index)) == 0 && (current_mask & (1 << index)) != 0) {
             SendMessageW(window, WM_COMMAND,
-                         MAKEWPARAM(kFirstAgentCommand + static_cast<int>(index), 0), 0);
+                         MAKEWPARAM(kFirstAgentCommand + static_cast<int>(index), BN_CLICKED), 0);
         }
     }
+}
+
+void SetView(HWND window, int view) {
+    SendMessageW(window, WM_COMMAND,
+                 MAKEWPARAM(view == 1 ? kViewCalendarCommand : kViewListCommand, BN_CLICKED), 0);
 }
 
 bool SaveWindowBitmap(HWND window, const std::filesystem::path& path) {
@@ -148,6 +148,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR command_line, int) {
     const bool add_claude = wcsstr(command_line, L"--add-claude") != nullptr;
     const bool all_agents = wcsstr(command_line, L"--all-agents") != nullptr;
     const bool hold_window = wcsstr(command_line, L"--hold") != nullptr;
+    const bool force_dark = wcsstr(command_line, L"--dark") != nullptr;
+    const bool force_light = wcsstr(command_line, L"--light") != nullptr;
+    const bool slow_capture = wcsstr(command_line, L"--slow") != nullptr;  // 等后台刷新完成再截图
+    const bool refresh_first = wcsstr(command_line, L"--refresh") != nullptr;  // 截图前先点"立即刷新"
     wchar_t executable[MAX_PATH]{};
     GetModuleFileNameW(nullptr, executable, MAX_PATH);
     const auto executable_path = std::filesystem::path(executable);
@@ -186,22 +190,21 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR command_line, int) {
         const auto window = FindOwnHistoryWindow();
         window_seen = window_seen || window != nullptr;
         if (window != nullptr && !configured) {
-            const auto tab = GetDlgItem(window, kHistoryTabId);
-            original_tab = TabCtrl_GetCurSel(tab);
+            original_tab = static_cast<int>(SendMessageW(window, kGetViewMessage, 0, 0));
             const int target_tab = show_calendar ? 1 : 0;
             if (original_tab != target_tab) {
-                TabCtrl_SetCurSel(tab, target_tab);
-                NMHDR notification{};
-                notification.hwndFrom = tab;
-                notification.idFrom = kHistoryTabId;
-                notification.code = TCN_SELCHANGE;
-                SendMessageW(window, WM_NOTIFY, kHistoryTabId,
-                             reinterpret_cast<LPARAM>(&notification));
+                SetView(window, target_tab);
             }
             const int desired_agent_mask = all_agents ? 0b111 : (add_claude ? 0b011 : 0b001);
             SetAgentSelection(window, desired_agent_mask);
+            if (force_dark || force_light) {
+                SendMessageW(window, kSetThemeMessage, force_dark ? 1 : 0, 0);
+            }
+            if (refresh_first) {
+                SendMessageW(window, WM_COMMAND, MAKEWPARAM(kRefreshCommand, BN_CLICKED), 0);
+            }
             configured = true;
-            capture_after = GetTickCount64() + 1'500;
+            capture_after = GetTickCount64() + (slow_capture ? 12'000 : 1'500);
         }
         if (window != nullptr && !hold_window && !captured && GetTickCount64() >= capture_after) {
             const auto filename = show_calendar
@@ -210,17 +213,13 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR command_line, int) {
                                       : (all_agents ? L"history-window-all-agents.bmp"
                                                     : (add_claude ? L"history-window-multi-agent.bmp"
                                                                   : L"history-window.bmp"));
-            const auto output = std::filesystem::path(executable).parent_path() / filename;
+            const std::wstring theme_prefix =
+                force_dark ? L"dark-" : (force_light ? L"light-" : L"");
+            const auto output = std::filesystem::path(executable).parent_path() /
+                                (theme_prefix + filename);
             captured = SaveWindowBitmap(window, output);
             if (original_tab != (show_calendar ? 1 : 0)) {
-                const auto tab = GetDlgItem(window, kHistoryTabId);
-                TabCtrl_SetCurSel(tab, original_tab);
-                NMHDR notification{};
-                notification.hwndFrom = tab;
-                notification.idFrom = kHistoryTabId;
-                notification.code = TCN_SELCHANGE;
-                SendMessageW(window, WM_NOTIFY, kHistoryTabId,
-                             reinterpret_cast<LPARAM>(&notification));
+                SetView(window, original_tab);
             }
             PostMessageW(window, WM_CLOSE, 0, 0);
         }

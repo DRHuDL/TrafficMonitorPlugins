@@ -8,6 +8,8 @@
 namespace token_usage {
 namespace {
 
+// 注意:升级此版本号会清空已缓存的全部历史,而原始日志可能已被清理、无法重建。
+// 仅在统计口径变化导致旧数据失效时才允许修改;新增数据来源不需要升级。
 constexpr const char* kIndexVersion = "3";
 
 std::string LastSuccessKey(SourceKind source) {
@@ -90,7 +92,8 @@ RefreshOutcome RefreshService::Refresh(const ParserPaths& paths, const std::stri
 
     run_parser(SourceKind::Codex, [&] { return ParseCodexLogs(repository, paths.codex_roots); });
     run_parser(SourceKind::Claude, [&] { return ParseClaudeLogs(repository, paths.claude_roots); });
-    run_parser(SourceKind::OpenCode, [&] { return ParseOpenCodeLogs(repository, paths.opencode_root); });
+    run_parser(SourceKind::Antigravity,
+               [&] { return ParseAntigravityLogs(repository, paths.antigravity_root); });
 
     repository.Begin();
     try {
@@ -165,8 +168,8 @@ UsageSnapshot RefreshService::BuildSnapshot(
                                            [](const auto& path) { return std::filesystem::exists(path); });
             status.path = paths.claude_roots.empty() ? std::filesystem::path{} : paths.claude_roots.front();
         } else {
-            status.available = std::filesystem::exists(paths.opencode_root);
-            status.path = paths.opencode_root;
+            status.available = std::filesystem::exists(paths.antigravity_root);
+            status.path = paths.antigravity_root;
         }
     }
     snapshot.last_refresh_utc_ms = ParseIntegerState(repository.GetState("last_refresh_utc_ms"));

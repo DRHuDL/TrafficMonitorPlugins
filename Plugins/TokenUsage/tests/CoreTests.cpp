@@ -12,6 +12,8 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <utility>
+#include <vector>
 
 using namespace token_usage;
 
@@ -95,7 +97,7 @@ void TestAgentSelection() {
             "multi-agent total failed");
     Require(AgentSelectionText(0b011) == L"Codex + Claude Code",
             "multi-agent label failed");
-    Require(AgentSelectionText(kAllAgentMask) == L"Codex + Claude Code + OpenCode",
+    Require(AgentSelectionText(kAllAgentMask) == L"Codex + Claude Code + Antigravity",
             "all-agent label failed");
     Require(SelectedAgentCount(0) == 1 && SelectedAgentCount(0b011) == 2 &&
                 SelectedAgentCount(kAllAgentMask) == 3,
@@ -177,6 +179,90 @@ std::uint64_t DailySourceTotal(UsageRepository& repository, const std::string& d
     return 0;
 }
 
+void PutVarint(std::string& out, std::uint64_t value) {
+    while (value >= 0x80) {
+        out.push_back(static_cast<char>((value & 0x7F) | 0x80));
+        value >>= 7;
+    }
+    out.push_back(static_cast<char>(value));
+}
+
+void PutVarintField(std::string& out, std::uint32_t field, std::uint64_t value) {
+    PutVarint(out, static_cast<std::uint64_t>(field) << 3);
+    PutVarint(out, value);
+}
+
+void PutBytesField(std::string& out, std::uint32_t field, const std::string& value) {
+    PutVarint(out, (static_cast<std::uint64_t>(field) << 3) | 2);
+    PutVarint(out, value.size());
+    out += value;
+}
+
+// 按观察到的 Antigravity step 元数据布局编码:1=创建时间,9=用量(2 输入/3 输出/5 缓存读/7 消息 ID,9/10 为输出拆分)。
+std::string AntigravityStepBlob(std::uint64_t seconds, const std::string& message_id,
+                                std::uint64_t input, std::uint64_t output,
+                                std::uint64_t cache_read) {
+    std::string timestamp;
+    PutVarintField(timestamp, 1, seconds);
+    PutVarintField(timestamp, 2, 500'000'000);
+    std::string usage;
+    PutVarintField(usage, 1, 1437);
+    PutVarintField(usage, 2, input);
+    PutVarintField(usage, 3, output);
+    if (cache_read > 0) {
+        PutVarintField(usage, 5, cache_read);
+    }
+    PutBytesField(usage, 7, message_id);
+    PutVarintField(usage, 9, output / 2);
+    PutVarintField(usage, 10, output - output / 2);
+    std::string blob;
+    PutBytesField(blob, 1, timestamp);
+    PutBytesField(blob, 9, usage);
+    PutBytesField(blob, 12, "trajectory-id");
+    return blob;
+}
+
+std::string HexLiteral(const std::string& bytes) {
+    static constexpr char digits[] = "0123456789ABCDEF";
+    std::string text = "X'";
+    for (const unsigned char value : bytes) {
+        text.push_back(digits[value >> 4]);
+        text.push_back(digits[value & 0x0F]);
+    }
+    text += "'";
+    return text;
+}
+
+void ExecuteExternalSql(const std::filesystem::path& path, const std::string& sql) {
+    sqlite3* database = nullptr;
+    const auto utf8 = WideToUtf8(path.wstring());
+    Require(sqlite3_open(utf8.c_str(), &database) == SQLITE_OK, "fixture database open failed");
+    const int result = sqlite3_exec(database, sql.c_str(), nullptr, nullptr, nullptr);
+    sqlite3_close(database);
+    Require(result == SQLITE_OK, "fixture database statement failed");
+}
+
+std::string InsertStepSql(int index, const std::string& metadata) {
+    return "INSERT INTO steps(idx,step_type,metadata) VALUES(" + std::to_string(index) + ",15," +
+           HexLiteral(metadata) + ");";
+}
+
+void CreateAntigravityDatabase(const std::filesystem::path& path,
+                               const std::vector<std::pair<int, std::string>>& steps) {
+    std::string sql =
+        "CREATE TABLE steps(idx integer,step_type integer NOT NULL DEFAULT 0,metadata blob,"
+        "PRIMARY KEY(idx));";
+    for (const auto& [index, metadata] : steps) {
+        sql += InsertStepSql(index, metadata);
+    }
+    ExecuteExternalSql(path, sql);
+}
+
+void AppendAntigravityStep(const std::filesystem::path& path, int index,
+                           const std::string& metadata) {
+    ExecuteExternalSql(path, InsertStepSql(index, metadata));
+}
+
 void TestParsers() {
     const auto root = std::filesystem::temp_directory_path() / L"TrafficMonitorTokenUsageParserTests";
     std::error_code error;
@@ -194,48 +280,64 @@ void TestParsers() {
     WriteText(claude_file,
               "{\"timestamp\":\"2026-07-22T17:00:00Z\",\"sessionId\":\"session-a\",\"requestId\":\"req-1\",\"message\":{\"id\":\"msg-1\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"cache_creation_input_tokens\":2,\"cache_read_input_tokens\":3,\"iterations\":[{\"type\":\"advisor_message\",\"model\":\"advisor\",\"input_tokens\":7,\"output_tokens\":1,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0}]}}}\n");
 
-    const auto opencode_root = root / L"opencode";
-    std::filesystem::create_directories(opencode_root);
-    const auto opencode_path = opencode_root / L"opencode.db";
-    sqlite3* external_database = nullptr;
-    const auto database_utf8 = WideToUtf8(opencode_path.wstring());
-    Require(sqlite3_open(database_utf8.c_str(), &external_database) == SQLITE_OK,
-            "fixture OpenCode database open failed");
-    Require(sqlite3_exec(external_database,
-                         "CREATE TABLE message(id TEXT PRIMARY KEY,session_id TEXT,time_created INTEGER,data TEXT);"
-                         "INSERT INTO message VALUES('msg-open','ses-open',1784750400000,"
-                         "'{\"tokens\":{\"total\":70,\"input\":10,\"output\":10,\"reasoning\":0,\"cache\":{\"read\":50,\"write\":0}},\"time\":{\"created\":1784750400000}}');",
-                         nullptr, nullptr, nullptr) == SQLITE_OK,
-            "fixture OpenCode database creation failed");
-    sqlite3_close(external_database);
+    // Antigravity:父会话库 + 子会话库(复制了同一条消息),验证跨库去重。
+    const auto antigravity_root = root / L"antigravity";
+    const auto conversations = antigravity_root / L"conversations";
+    std::filesystem::create_directories(conversations);
+    // 1784750400 = 2026-07-22T20:00:00Z。msg-a:输入 10 + 输出 10 + 缓存读 50 = 70;msg-b = 3。
+    const auto parent_database = conversations / L"parent.db";
+    CreateAntigravityDatabase(
+        parent_database,
+        {{0, AntigravityStepBlob(1784750400, "msg-a", 10, 10, 50)},
+         {1, "\x0a\x02\x08\x01"},  // 没有用量的 step(例如工具调用)。
+         {2, AntigravityStepBlob(1784750401, "msg-b", 1, 2, 0)},
+         {3, "\xff"}});             // 损坏的 protobuf,只应计入解析错误。
+    CreateAntigravityDatabase(conversations / L"child.db",
+                              {{0, AntigravityStepBlob(1784750400, "msg-a", 10, 10, 50)}});
 
     UsageRepository repository;
     repository.Open(root / L"cache.db");
     repository.Begin();
     const auto codex_report = ParseCodexLogs(repository, {codex_root});
     const auto claude_report = ParseClaudeLogs(repository, {claude_root});
-    const auto opencode_report = ParseOpenCodeLogs(repository, opencode_root);
+    const auto antigravity_report = ParseAntigravityLogs(repository, antigravity_root);
     repository.RebuildDailyTotals();
     repository.Commit();
 
     Require(codex_report.events_seen == 1 && codex_report.parse_errors == 1,
             "Codex parser fixture failed");
     Require(claude_report.events_seen == 2, "Claude advisor parser fixture failed");
-    Require(opencode_report.events_seen == 1, "OpenCode database parser fixture failed");
+    Require(antigravity_report.available && antigravity_report.files_scanned == 2 &&
+                antigravity_report.events_seen == 3 && antigravity_report.parse_errors == 1 &&
+                antigravity_report.error.empty(),
+            "Antigravity database parser fixture failed");
     Require(repository.CountEvents(SourceKind::Codex) == 1, "Codex event persistence failed");
     Require(repository.CountEvents(SourceKind::Claude) == 2, "Claude event persistence failed");
-    Require(repository.CountEvents(SourceKind::OpenCode) == 1, "OpenCode event persistence failed");
+    // 父子库中的同一条消息只计一次;输出的 9/10 拆分字段不得重复累加。
+    Require(repository.CountEvents(SourceKind::Antigravity) == 2,
+            "Antigravity cross-database dedupe failed");
+    Require(DailySourceTotal(repository, "2026-07-23", SourceKind::Antigravity) == 73 ||
+                DailySourceTotal(repository, "2026-07-22", SourceKind::Antigravity) == 73,
+            "Antigravity token total failed");
 
     repository.Begin();
     ParseCodexLogs(repository, {codex_root});
     ParseClaudeLogs(repository, {claude_root});
-    ParseOpenCodeLogs(repository, opencode_root);
+    ParseAntigravityLogs(repository, antigravity_root);
     repository.RebuildDailyTotals();
     repository.Commit();
     Require(repository.CountEvents(SourceKind::Codex) == 1 &&
                 repository.CountEvents(SourceKind::Claude) == 2 &&
-                repository.CountEvents(SourceKind::OpenCode) == 1,
+                repository.CountEvents(SourceKind::Antigravity) == 2,
             "parser idempotency failed");
+
+    // 增量:会话库追加新 step 后只多出一条事件。
+    AppendAntigravityStep(parent_database, 4, AntigravityStepBlob(1784750402, "msg-c", 4, 4, 0));
+    repository.Begin();
+    ParseAntigravityLogs(repository, antigravity_root);
+    repository.Commit();
+    Require(repository.CountEvents(SourceKind::Antigravity) == 3,
+            "Antigravity incremental parsing failed");
 
     WriteText(codex_file,
               "{\"timestamp\":\"2026-07-22T16:30:00Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"input_tokens\":30,\"output_tokens\":10,\"total_tokens\":40},\"total_token_usage\":{\"input_tokens\":130,\"output_tokens\":30,\"total_tokens\":160}}}}\n",

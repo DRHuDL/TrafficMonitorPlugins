@@ -21,7 +21,8 @@ struct ParserReport {
 struct ParserPaths {
     std::vector<std::filesystem::path> codex_roots;
     std::vector<std::filesystem::path> claude_roots;
-    std::filesystem::path opencode_root;
+    // Antigravity 数据根目录(含 conversations\*.db),默认 %USERPROFILE%\.gemini\antigravity。
+    std::filesystem::path antigravity_root;
 };
 
 ParserPaths DiscoverParserPaths();
@@ -29,7 +30,7 @@ ParserReport ParseCodexLogs(UsageRepository& repository,
                             const std::vector<std::filesystem::path>& roots);
 ParserReport ParseClaudeLogs(UsageRepository& repository,
                              const std::vector<std::filesystem::path>& roots);
-ParserReport ParseOpenCodeLogs(UsageRepository& repository, const std::filesystem::path& root);
+ParserReport ParseAntigravityLogs(UsageRepository& repository, const std::filesystem::path& root);
 
 } // namespace token_usage
 
